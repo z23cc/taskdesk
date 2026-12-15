@@ -6,14 +6,29 @@ stream.
 
 ```
 taskdesk/
-├── moon.work          # workspace: spec + server (desktop joins in W3)
+├── moon.work          # workspace: spec + server
 ├── spec/              # z23cc/taskdesk_api_spec — pure 3-target contract (webbit only)
 ├── server/            # z23cc/taskdesk_server  — native service (-lsqlite3)
 │   ├── sqlite_store/  # NUL-safe libsqlite3 stub + single-transaction task store
 │   ├── hub/           # in-process commit notifier (0 ms SSE wakeup)
 │   ├── app/           # App, policies, Router, /events SSE, /ping
 │   └── cmd/main/      # CLI: --http | --stdio
-└── scripts/           # verify_e2e.py — real cross-process acceptance run
+├── desktop/           # z23cc/taskdesk_desktop — macOS window (op_binding + NativeBit)
+│   ├── moon.work      # its own workspace: . + ../spec + ../../op_binding + ../../nativebit
+│   ├── contract.mbt   # the five shared OpSpecs frozen into contracts and routes
+│   ├── sse.mbt        # SseClient link: backoff, resync, auth revocation
+│   ├── app.mbt        # state, update, and the one event-loop tick
+│   ├── view.mbt       # top bar, list, full-widget form, recovery panels
+│   └── smoke.mbt      # --smoke: the same code driven without a window
+└── scripts/           # run.sh, verify_e2e.py, verify_desktop_e2e.py, drop_proxy.py
+```
+
+`desktop/` is a separate module with its own workspace so the root workspace stays
+`spec` + `server`. Build it from `desktop/`, always scoped to the current package, so a
+sibling checkout is never written to:
+
+```sh
+cd desktop && moon check --deny-warn --target native . && moon build --target native .
 ```
 
 ## Run it
@@ -133,6 +148,27 @@ STDIO, for Claude Desktop / Codex style configuration:
 Point it at the same `--db` file the HTTP server uses; both processes write through WAL with
 `busy_timeout=5000` and a `BEGIN IMMEDIATE` transaction per write.
 
+## The macOS desktop
+
+```sh
+bash scripts/run.sh                 # build everything, start a server, open TaskDesk.app
+bash scripts/run.sh --smoke         # headless self-check (no window, no proxy)
+bash scripts/run.sh --url http://127.0.0.1:8787   # attach to a server already running
+```
+
+An interactive launch is wrapped as `_build/macos/TaskDesk.app`
+(`dev.z23cc.taskdesk`); `--smoke` runs the bare binary. The client takes
+`--url`, `--db`, `--server-bin`, `--token` (default `human-alice`) and `--smoke`.
+
+`Copy STDIO MCP Cmd` in the top bar puts
+`<server_bin> --stdio --db <db_path> --subject agent-stdio` on the clipboard, which is
+exactly the command an external agent needs to join the same database.
+
+The window polls on a 16 ms capped wait while the change stream is live or waiting to
+reconnect. SSE bytes arrive on a background thread and cannot wake the UI as OS input
+would, so the wait has to be capped; `WindowSource` still requests a frame only when
+something changed, so an idle stream costs a queue check and no rendering.
+
 ## Verify
 
 ```sh
@@ -141,5 +177,10 @@ cd spec   && moon check --deny-warn --target native   && moon test --deny-warn -
           && moon check --deny-warn --target wasm-gc  && moon test --deny-warn --target wasm-gc
 cd server && moon check --deny-warn --target native   && moon test --deny-warn --target native
           && moon build --deny-warn --target native
-python3 scripts/verify_e2e.py   # standard library only, no third-party packages
+# `moon fmt` is scoped to `.`: unscoped it formats every workspace member, which would
+# write into the sibling `op_binding` and `nativebit` checkouts.
+cd desktop && moon info && moon fmt . && moon check --deny-warn --target native .
+          && moon test --target native . && moon build --target native .
+python3 scripts/verify_e2e.py           # standard library only, no third-party packages
+python3 scripts/verify_desktop_e2e.py   # the desktop's 7 checks, real processes throughout
 ```

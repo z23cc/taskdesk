@@ -1,0 +1,6 @@
+members = [
+  ".",
+  "../spec",
+  "../../op_binding",
+  "../../nativebit",
+]
