@@ -1,0 +1,13 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "z23cc/taskdesk_server/cmd/main"
+
+// Values
+
+// Errors
+
+// Types and methods
+type RuntimeStatsObserver
+
+// Type aliases
+
+// Traits

@@ -1,0 +1,59 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "z23cc/taskdesk_server/app"
+
+import {
+  "z23cc/taskdesk_server/sqlite_store",
+  "z23cc/webbit/core",
+  "z23cc/webbit/http",
+  "z23cc/webbit/mcp",
+}
+
+// Values
+pub const SERVICE_NAME : String = "taskdesk"
+
+pub const SERVICE_VERSION : String = "0.1.0"
+
+pub const SSE_BATCH : Int32 = 64
+
+pub const SSE_HEARTBEAT_MS : Int32 = 15_000
+
+pub const SSE_MAX_CATCHUP : Int64 = 500
+
+pub const SSE_PROBE_MS : Int32 = 250
+
+pub const STDIO_SUBJECT : String = "agent-stdio"
+
+pub const TENANT : String = "local"
+
+pub fn agent_identity() -> @core.Identity
+
+pub fn build_mcp(@core.App[@sqlite_store.TaskSqliteStore], deps~ : @core.RuntimeDeps) -> @mcp.McpServer[@sqlite_store.TaskSqliteStore]
+
+pub fn build_router(@core.App[@sqlite_store.TaskSqliteStore], deps~ : @core.RuntimeDeps, mcp_mount~ : @http.McpMount[@sqlite_store.TaskSqliteStore]) -> @http.Router[@sqlite_store.TaskSqliteStore]
+
+pub fn discovery_config() -> @http.DiscoveryConfig
+
+pub fn human_identity() -> @core.Identity
+
+pub fn reader_identity() -> @core.Identity
+
+pub fn register_events_route(@http.Router[@sqlite_store.TaskSqliteStore]) -> Unit
+
+pub fn server_info() -> @mcp.ServerInfo
+
+pub fn stdio_identity(subject? : String) -> @core.Identity
+
+pub fn taskdesk_app() -> @core.App[@sqlite_store.TaskSqliteStore]
+
+// Errors
+
+// Types and methods
+pub struct BearerAuth {
+  // private fields
+}
+pub fn BearerAuth::new() -> Self
+pub impl @core.Authenticator for BearerAuth
+
+// Type aliases
+
+// Traits

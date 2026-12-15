@@ -1,0 +1,129 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "z23cc/taskdesk_api_spec"
+
+import {
+  "moonbitlang/core/debug",
+  "moonbitlang/core/json",
+  "z23cc/webbit/schema",
+  "z23cc/webbit/spec",
+}
+
+// Values
+pub fn audit_note_schema() -> @schema.Schema[String]
+
+pub fn task_create_input_schema() -> @schema.Schema[TaskCreateInput]
+
+pub fn task_delete_input_schema() -> @schema.Schema[TaskDeleteInput]
+
+pub fn task_delete_output_schema() -> @schema.Schema[TaskDeleteOutput]
+
+pub fn task_id_input_schema() -> @schema.Schema[TaskIdInput]
+
+pub fn task_id_schema() -> @schema.Schema[String]
+
+pub fn task_item_schema() -> @schema.Schema[TaskItem]
+
+pub fn task_list_input_schema() -> @schema.Schema[TaskListInput]
+
+pub fn task_list_output_schema() -> @schema.Schema[TaskListOutput]
+
+pub fn task_priority_schema() -> @schema.Schema[Int32]
+
+pub fn task_status_schema() -> @schema.Schema[TaskStatus]
+
+pub fn task_title_schema() -> @schema.Schema[String]
+
+pub fn task_update_input_schema() -> @schema.Schema[TaskUpdateInput]
+
+pub fn tasks_create_spec() -> @spec.OpSpec[TaskCreateInput, TaskItem, TaskError]
+
+pub fn tasks_delete_spec() -> @spec.OpSpec[TaskDeleteInput, TaskDeleteOutput, TaskError]
+
+pub fn tasks_get_spec() -> @spec.OpSpec[TaskIdInput, TaskItem, TaskError]
+
+pub fn tasks_list_spec() -> @spec.OpSpec[TaskListInput, TaskListOutput, TaskError]
+
+pub fn tasks_update_spec() -> @spec.OpSpec[TaskUpdateInput, TaskItem, TaskError]
+
+// Errors
+#derive(Eq, @debug.Debug)
+pub(all) suberror TaskError {
+  NotFound(id~ : String)
+  RevisionConflict(id~ : String, expected~ : Int32, actual~ : Int32)
+  ReviewPending(id~ : String)
+  StorageUnavailable
+}
+pub impl @spec.IntoFault for TaskError
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) struct TaskCreateInput {
+  title : String
+  status : TaskStatus
+  priority : Int32
+  needs_review : Bool
+  audit_note : String?
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct TaskDeleteInput {
+  id : String
+  expected_revision : Int32
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct TaskDeleteOutput {
+  deleted_id : String
+  final_revision : Int32
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct TaskIdInput {
+  id : String
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct TaskItem {
+  id : String
+  title : String
+  status : TaskStatus
+  priority : Int32
+  needs_review : Bool
+  revision : Int32
+  updated_by : String
+  updated_at_ms : Double
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct TaskListInput {
+  status : TaskStatus?
+  q : String?
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct TaskListOutput {
+  items : Array[TaskItem]
+}
+
+#derive(Eq, @debug.Debug, @json.FromJson, @json.ToJson)
+pub(all) enum TaskStatus {
+  Open
+  InProgress
+  Blocked
+  Done
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct TaskUpdateInput {
+  id : String
+  expected_revision : Int32
+  title : String
+  status : TaskStatus
+  priority : Int32
+  needs_review : Bool
+  audit_note : String?
+}
+
+// Type aliases
+
+// Traits

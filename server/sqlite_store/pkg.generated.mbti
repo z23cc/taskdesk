@@ -1,0 +1,50 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "z23cc/taskdesk_server/sqlite_store"
+
+import {
+  "moonbitlang/core/debug",
+  "moonbitlang/core/json",
+  "z23cc/taskdesk_api_spec",
+  "z23cc/taskdesk_server/hub",
+  "z23cc/webbit/core",
+}
+
+// Values
+
+// Errors
+
+// Types and methods
+pub struct ChangeReader {
+  // private fields
+}
+pub fn ChangeReader::close(Self) -> Unit
+pub fn ChangeReader::max_seq(Self) -> Int64 raise @taskdesk_api_spec.TaskError
+pub fn ChangeReader::read_since(Self, Int64, limit~ : Int32) -> Array[ChangeRow] raise @taskdesk_api_spec.TaskError
+
+#derive(Eq, @debug.Debug)
+pub(all) struct ChangeRow {
+  seq : Int64
+  kind : String
+  task_id : String
+  revision : Int32
+  actor : String
+  created_at : Int64
+}
+pub fn ChangeRow::to_json(Self) -> @json.Json
+
+pub struct TaskSqliteStore {
+  // private fields
+}
+pub fn TaskSqliteStore::create_task(Self, @core.Principal, @taskdesk_api_spec.TaskCreateInput) -> @taskdesk_api_spec.TaskItem raise @taskdesk_api_spec.TaskError
+pub fn TaskSqliteStore::delete_task(Self, @core.Principal, @taskdesk_api_spec.TaskDeleteInput) -> @taskdesk_api_spec.TaskDeleteOutput raise @taskdesk_api_spec.TaskError
+pub fn TaskSqliteStore::get_task(Self, String) -> @taskdesk_api_spec.TaskItem raise @taskdesk_api_spec.TaskError
+pub fn TaskSqliteStore::hub(Self) -> @hub.EventHub
+pub fn TaskSqliteStore::list_tasks(Self, @taskdesk_api_spec.TaskListInput) -> @taskdesk_api_spec.TaskListOutput raise @taskdesk_api_spec.TaskError
+pub fn TaskSqliteStore::open(String, now_ms~ : () -> Int64, hub~ : @hub.EventHub) -> Self raise @taskdesk_api_spec.TaskError
+pub fn TaskSqliteStore::open_changes(Self) -> ChangeReader raise @taskdesk_api_spec.TaskError
+pub fn TaskSqliteStore::update_task(Self, @core.Principal, @taskdesk_api_spec.TaskUpdateInput) -> @taskdesk_api_spec.TaskItem raise @taskdesk_api_spec.TaskError
+pub impl @core.IdempotencyStore for TaskSqliteStore
+
+// Type aliases
+
+// Traits

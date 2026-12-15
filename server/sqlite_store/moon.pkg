@@ -1,0 +1,16 @@
+import {
+  "z23cc/taskdesk_api_spec" @api,
+  "z23cc/taskdesk_server/hub",
+  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/json",
+  "z23cc/webbit" @wb,
+}
+
+supported_targets = "+native"
+
+pkgtype(kind: "library")
+
+options(
+  link: { "native": { "cc-link-flags": "-lsqlite3" } },
+  "native-stub": [ "sqlite_stub.c" ],
+)

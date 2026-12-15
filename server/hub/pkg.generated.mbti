@@ -1,0 +1,19 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "z23cc/taskdesk_server/hub"
+
+// Values
+
+// Errors
+
+// Types and methods
+pub struct EventHub {
+  // private fields
+}
+pub fn EventHub::new() -> Self
+pub fn EventHub::notify(Self) -> Unit
+pub fn EventHub::version(Self) -> Int64
+pub async fn EventHub::wait_for_change(Self, Int64, timeout_ms~ : Int32) -> Unit
+
+// Type aliases
+
+// Traits
