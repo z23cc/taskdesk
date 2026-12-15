@@ -69,6 +69,13 @@ struct SseLink {
   /// True once a gap is known. The next connect then carries no cursor at all,
   /// because resuming from a stale id would silently skip the missed writes.
   mut distrust_cursor : Bool
+  /// The last value `client.last_event_id()` was *seen* holding.
+  ///
+  /// The client's cursor persists across ticks, so re-reading it every tick and
+  /// assigning it would keep overwriting `resume_id` with the same stale id --
+  /// including over a restart point a `resync` frame had just supplied in its
+  /// `data`. Only a change is news.
+  mut observed_event_id : String?
   mut last_seq : String
   mut note : String
 }
@@ -77,12 +84,17 @@ struct SseLink {
 fn SseLink::new(base_url : String, token : String) -> SseLink {
   {
     client: @mac_http.SseClient::new(),
-    url: base_url + "/events",
+    // Normalized again rather than trusted: a trailing slash here would make
+    // every connect ask for `//events`, which the server 404s, and a 404 is not
+    // an auth refusal -- so the link would reconnect on the ladder forever
+    // while the badge claimed it was merely reconnecting.
+    url: normalize_base_url(base_url) + "/events",
     token,
     phase: Cold,
     attempt: 0,
     resume_id: None,
     distrust_cursor: false,
+    observed_event_id: None,
     last_seq: "",
     note: "connecting",
   }
@@ -112,6 +124,10 @@ fn SseLink::wants_tick(self : SseLink) -> Bool {
 fn SseLink::open(self : SseLink) -> Unit {
   let cursor = if self.distrust_cursor { None } else { self.resume_id }
   self.distrust_cursor = false
+  // `connect` clears the client's own `last_event_id()`. Forgetting what we last
+  // saw it holding keeps that clear from reading as a change on the next tick,
+  // which would wipe the resume point we are connecting with right now.
+  self.observed_event_id = None
   match cursor {
     Some(id) =>
       self.client.connect(
@@ -218,6 +234,45 @@ fn SseLink::absorb(
 }
 
 ///|
+/// Adopt the stream's own cursor, but only when it actually moved.
+///
+/// The client's `last_event_id()` is the authority on where the stream stands: a
+/// frame carrying only an `id:` advances it without ever being delivered, so
+/// tracking ids off delivered frames alone would resume from a point the stream
+/// has already passed. It is also *persistent*, which is the trap -- assigning
+/// it every tick would keep re-applying one stale id, overwriting a restart
+/// point a `resync` had supplied in its `data` on the tick before.
+///
+/// An empty id is the server explicitly clearing the cursor, which is not the
+/// same as having no opinion, so it drops the resume point rather than being
+/// skipped over.
+///
+/// Returns true when a genuinely new id was adopted.
+fn SseLink::adopt_cursor(self : SseLink, observed : String?) -> Bool {
+  guard observed != self.observed_event_id else { return false }
+  self.observed_event_id = observed
+  match observed {
+    Some("") => {
+      self.resume_id = None
+      false
+    }
+    Some(id) => {
+      self.resume_id = Some(id)
+      // A fresh id on a live stream is a restart point taken *after* whatever
+      // reload an earlier gap forced, so the gap stops being a reason to throw
+      // the cursor away. Without this an overflow cost a full reload on every
+      // reconnect for the rest of the session.
+      if self.phase is Live {
+        self.distrust_cursor = false
+      }
+      true
+    }
+    // `connect` cleared it; our own resume point is what the reconnect carries.
+    None => false
+  }
+}
+
+///|
 /// Drain the queue, fold every frame into the link, then advance the connection
 /// state machine. Called from the window source and from the smoke run's own
 /// loop, so both exercise the same code.
@@ -229,16 +284,9 @@ fn SseLink::tick(self : SseLink, now_ms : UInt64) -> SseOutcome {
   // lose the very writes the reconnect is meant to catch up on.
   let frames = self.client.poll()
 
-  // The client's cursor is the authority and is adopted here, right after the
-  // drain that advanced it: a frame carrying only an `id:` moves it without ever
-  // being delivered, so tracking ids off delivered frames alone would resume
-  // from a point the stream has already passed.
-  //
   // Read before the frames are folded in, so a `resync` -- which carries its
   // restart point in `data` and no `id:` at all -- still has the last word.
-  if self.client.last_event_id() is Some(id) && id != "" {
-    self.resume_id = Some(id)
-  }
+  ignore(self.adopt_cursor(self.client.last_event_id()))
   for event in frames {
     self.absorb(event.event, event.data, out)
   }

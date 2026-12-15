@@ -140,8 +140,55 @@ test "the update contract marks audit_note write-only and the rest required" {
 test "stdio_mcp_command spells the exact line an external agent pastes" {
   assert_eq(
     stdio_mcp_command("/opt/taskdesk/server.exe", "/var/db/taskdesk.db"),
-    "/opt/taskdesk/server.exe --stdio --db /var/db/taskdesk.db --subject agent-stdio",
+    "'/opt/taskdesk/server.exe' --stdio --db '/var/db/taskdesk.db' --subject agent-stdio",
   )
+}
+
+///|
+test "stdio_mcp_command quotes paths a shell would otherwise split or execute" {
+  // A space is the common case and silently produces a *different*, shorter
+  // `--db` argument; the rest are the reason quoting is unconditional rather
+  // than applied to paths that look suspicious.
+  assert_eq(
+    stdio_mcp_command("/Applications/My Server.exe", "/Users/a b/My Tasks.db"),
+    "'/Applications/My Server.exe' --stdio --db '/Users/a b/My Tasks.db' --subject agent-stdio",
+  )
+  // The one character single quotes cannot hold: close, escape, reopen.
+  assert_eq(
+    posix_quote("/Users/o'brien/tasks.db"),
+    "'/Users/o'\\''brien/tasks.db'",
+  )
+  // Command substitution, a statement separator and a variable all survive as
+  // literal text rather than being run or expanded.
+  for
+    hostile in [
+      "/tmp/$(id).db", "/tmp/a;rm -rf ~.db", "/tmp/`whoami`.db", "/tmp/${HOME}.db",
+      "/tmp/a&b.db", "/tmp/a|b.db", "/tmp/a\nb.db",
+    ] {
+    let quoted = posix_quote(hostile)
+    assert_true(quoted.length() == hostile.length() + 2)
+    assert_eq(quoted, "'" + hostile + "'")
+  }
+}
+
+///|
+test "normalize_base_url strips every trailing slash and leaves the rest alone" {
+  // `//events` and `//tasks` are 404s, and a 404 is not an auth refusal, so the
+  // stream would have reconnected on the ladder forever.
+  for
+    raw in [
+      "http://127.0.0.1:8787/", "http://127.0.0.1:8787//", "http://127.0.0.1:8787///",
+    ] {
+    assert_eq(normalize_base_url(raw), "http://127.0.0.1:8787")
+  }
+  assert_eq(
+    normalize_base_url("http://127.0.0.1:8787"),
+    "http://127.0.0.1:8787",
+  )
+  // A path prefix keeps its interior slashes; only the tail is trimmed.
+  assert_eq(normalize_base_url("http://host:1/api/v1/"), "http://host:1/api/v1")
+  assert_eq(normalize_base_url(""), "")
+  assert_eq(normalize_base_url("/"), "")
 }
 
 ///|

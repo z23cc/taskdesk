@@ -16,6 +16,12 @@ type DeskMsg
 
 type DeskState
 
+#derive(Eq, @debug.Debug)
+type FrozenKind
+
+#derive(Eq, @debug.Debug)
+type FrozenRecord
+
 #derive(Eq)
 type Pane
 

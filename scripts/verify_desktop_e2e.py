@@ -19,6 +19,7 @@ import json
 import os
 import re
 import select
+import shlex
 import signal
 import sqlite3
 import subprocess
@@ -177,22 +178,24 @@ class Desktop:
 
     PREFIX = "[taskdesk] "
 
-    def __init__(self, base_url, db, log_path):
+    def __init__(self, base_url, db, log_path, harness=True):
         self.log_path = log_path
+        argv = [
+            str(DESKTOP_BIN),
+            "--smoke",
+            "--url",
+            base_url,
+            "--db",
+            str(db),
+            "--server-bin",
+            str(SERVER_BIN),
+            "--token",
+            "human-alice",
+        ]
+        if harness:
+            argv.append("--harness")
         self.process = subprocess.Popen(
-            [
-                str(DESKTOP_BIN),
-                "--smoke",
-                "--url",
-                base_url,
-                "--db",
-                str(db),
-                "--server-bin",
-                str(SERVER_BIN),
-                "--token",
-                "human-alice",
-                "--harness",
-            ],
+            argv,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=log_path.open("wb"),
@@ -613,13 +616,190 @@ def run(tmp):
             second_http.stop()
 
 
+def check_signed_bundle():
+    """`run.sh --bundle-only` must produce a bundle macOS accepts.
+
+    An unsigned bundle gets a new code identity on every rebuild, so the
+    keychain, TCC and the accessibility APIs re-ask for permission each time and
+    nothing the tester granted survives to the next run.
+    """
+    subprocess.run(
+        ["bash", str(ROOT / "scripts/run.sh"), "--bundle-only"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    bundle = ROOT / "_build/macos/TaskDesk.app"
+    assert bundle.is_dir(), bundle
+    subprocess.run(
+        ["codesign", "--verify", "--deep", "--strict", str(bundle)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    shown = subprocess.run(
+        ["codesign", "--display", "--verbose=2", str(bundle)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    blob = shown.stdout + shown.stderr
+    assert "Identifier=dev.z23cc.taskdesk" in blob, blob
+    return "8. run.sh --bundle-only signs TaskDesk.app and codesign --verify --deep --strict accepts it"
+
+
+def check_trailing_slash_origin():
+    """`--url http://host:port/` must behave exactly like the bare origin.
+
+    Both the REST transport and the SSE link join by plain concatenation, so an
+    un-normalized trailing slash asks for `//tasks` and `//events`: every read
+    404s and the stream reconnects forever while the badge only says
+    "Reconnecting".
+    """
+    with tempfile.TemporaryDirectory(prefix="taskdesk-slash-") as directory:
+        tmp = Path(directory)
+        http = Http(tmp / "slash.db", tmp / "slash-http.log")
+        try:
+            desktop = Desktop(
+                f"http://127.0.0.1:{http.port}/",
+                tmp / "slash.db",
+                tmp / "slash-desktop.log",
+                harness=False,
+            )
+            try:
+                desktop.expect("SSE_OPEN", timeout=MARKER_TIMEOUT)
+                desktop.expect("TASKDESK_SMOKE_PASS", timeout=MARKER_TIMEOUT)
+            finally:
+                desktop.stop()
+        finally:
+            http.stop()
+    return "9. --url with a trailing slash still reaches the stream and passes the smoke run"
+
+
+def server_pids():
+    """PIDs of every `server --http` process on this machine.
+
+    Compared as a before/after set rather than asserted empty: a tester may have
+    `run.sh` open while this script runs, and failing the acceptance gate for
+    somebody else's window would make the gate useless.
+    """
+    found = subprocess.run(
+        ["pgrep", "-f", "taskdesk_server/cmd/main"],
+        capture_output=True,
+        text=True,
+    )
+    if found.returncode != 0:
+        return set()
+    return {int(line) for line in found.stdout.split()}
+
+
+def check_quoted_mcp_command():
+    """The printed STDIO MCP line must parse back to the exact paths.
+
+    The command is copied for a human to paste into a shell, so a path is shell
+    source: a space silently makes `--db` a different, shorter file and a `;` or
+    a backtick runs whatever follows.
+    """
+    before = server_pids()
+    with tempfile.TemporaryDirectory(prefix="taskdesk-quote-") as directory:
+        hostile = Path(directory) / "a b'c"
+        hostile.mkdir()
+        db = hostile / "smoke.db"
+        done = subprocess.run(
+            ["bash", str(ROOT / "scripts/run.sh"), "--smoke", "--db", str(db)],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+        blob = done.stdout + done.stderr
+        assert "TASKDESK_SMOKE_PASS" in blob, blob[-4000:]
+        printed = [
+            line.split("STDIO MCP:", 1)[1].strip()
+            for line in blob.splitlines()
+            if "STDIO MCP:" in line
+        ]
+        assert printed, blob[-4000:]
+        # Parsed the way a POSIX shell would, which is the only test that matters.
+        argv = shlex.split(printed[0])
+        assert argv[0] == str(SERVER_BIN), argv
+        assert argv[1:3] == ["--stdio", "--db"], argv
+        assert argv[3] == str(db), (argv[3], str(db))
+        assert argv[4:] == ["--subject", "agent-stdio"], argv
+    leaked = server_pids() - before
+    assert not leaked, f"run.sh --smoke left servers behind: {sorted(leaked)}"
+    return "10. the STDIO MCP command survives a path with a space and a quote, and run.sh --smoke leaks no server"
+
+
+def check_sigterm_takes_everything_down():
+    """A signalled `run.sh` must take its server with it and exit 143.
+
+    `exec`ing the app discards the traps, and running it in the foreground is no
+    better: bash runs no trap while it waits on a foreground child, so a
+    `SIGTERM` is held until the app exits on its own -- which for a GUI app means
+    never. Either way launchd adopts the server and it keeps holding the
+    database. `--harness` is used because it parks the smoke run at
+    `AWAIT_STDIO`, which guarantees the app is still alive when the signal
+    arrives; interactive and smoke share the same `& APP_PID; wait` path.
+    """
+    before = server_pids()
+    with tempfile.TemporaryDirectory(prefix="taskdesk-term-") as directory:
+        log = Path(directory) / "term.log"
+        with log.open("wb") as sink:
+            run = subprocess.Popen(
+                [
+                    "bash",
+                    str(ROOT / "scripts/run.sh"),
+                    "--smoke",
+                    "--harness",
+                    "--db",
+                    str(Path(directory) / "term.db"),
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=sink,
+                stderr=subprocess.STDOUT,
+            )
+            try:
+                deadline = time.monotonic() + MARKER_TIMEOUT
+                while time.monotonic() < deadline:
+                    if "TaskDesk on http" in log.read_text(errors="replace"):
+                        break
+                    if run.poll() is not None:
+                        raise RuntimeError(
+                            f"run.sh exited early with {run.returncode}:\n"
+                            f"{log.read_text(errors='replace')[-4000:]}"
+                        )
+                    time.sleep(0.05)
+                else:
+                    raise RuntimeError("run.sh never reported its server")
+                run.send_signal(signal.SIGTERM)
+                started = time.monotonic()
+                code = run.wait(timeout=30)
+                elapsed = time.monotonic() - started
+            finally:
+                if run.poll() is None:
+                    run.kill()
+                    run.wait(timeout=BOOT_TIMEOUT)
+    assert code == 143, f"run.sh exited {code}, not 143 (SIGTERM)"
+    leaked = server_pids() - before
+    assert not leaked, f"SIGTERM left servers behind: {sorted(leaked)}"
+    return (
+        f"11. SIGTERM brought run.sh down in {elapsed:.2f}s with exit 143 and no "
+        "orphaned server"
+    )
+
+
 def main():
     build()
     with tempfile.TemporaryDirectory(prefix="taskdesk-desktop-e2e-") as directory:
         checks = run(Path(directory))
+    checks.append(check_signed_bundle())
+    checks.append(check_trailing_slash_origin())
+    checks.append(check_quoted_mcp_command())
+    checks.append(check_sigterm_takes_everything_down())
     for line in checks:
         print(f"PASS {line}")
-    print("PASS all 7 desktop acceptance checks against real processes")
+    print(f"PASS all {len(checks)} desktop acceptance checks against real processes")
 
 
 if __name__ == "__main__":

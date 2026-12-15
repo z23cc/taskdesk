@@ -5,6 +5,42 @@
 ///|
 /// White on `theme.bg_selected`, the one pairing that stays readable in both
 /// the light and the dark theme.
+/// Keys of the two scroll containers, so a test can ask the scene whether the
+/// engine really treats them as scrollable.
+const SIDEBAR_LIST_KEY : UInt64 = 7001UL
+
+///|
+const DETAIL_SCROLL_KEY : UInt64 = 7002UL
+
+///|
+/// Filters per row in the sidebar. Five buttons do not fit on one 264pt row.
+const FILTERS_PER_ROW : Int32 = 3
+
+///|
+/// Height of the window's own chrome above and below the two columns: 16pt of
+/// padding top and bottom, the title row, the divider, the status line and the
+/// three 12pt gaps between them.
+const CHROME_H_PT : Float = 125.0
+
+///|
+/// Usable height for the body row, in points.
+///
+/// A flex item's percentage height does not clamp it to its parent in this
+/// engine -- the column simply grew to fit twelve cards and ran 860pt past the
+/// bottom of the window -- so the panes are given an explicit height computed
+/// from the live viewport instead.
+fn body_height_pt(state : DeskState) -> Float {
+  let scale = if state.scale > 0.0 { state.scale } else { 1.0 }
+  let window_h = Float::from_int(state.h_px) / scale
+  let usable = window_h - CHROME_H_PT
+  if usable < 120.0 {
+    120.0
+  } else {
+    usable
+  }
+}
+
+///|
 fn on_selected_text() -> @nb.Color {
   @nb.Color::rgb(255, 255, 255)
 }
@@ -49,6 +85,20 @@ fn pill(
 /// itself is held in application state. It never reaches `FormViewState`, and
 /// the draft only ever receives it as a staged write-only field, so
 /// `persistable_snapshot()` cannot carry it.
+/// The input is built here rather than taken from `@base.text_input_view`.
+///
+/// `render.mbt` already appends `ctx.error_node()` after whatever a custom
+/// widget returns, and `text_input_view` publishes an error node of its own
+/// whenever `error` is non-empty -- so passing the error through produced *two*
+/// `ErrorMessage` nodes for one field, and a screen reader announced the
+/// rejection twice. Dropping `error` removes the duplicate but also drops the
+/// `ax_invalid` bit, which `text_input_view` only sets when it has an error to
+/// show; and the bit has to land on the node keyed `input_key`, which is the
+/// inner field, not the column the helper returns.
+///
+/// So the field is assembled directly, which is also what the framework does for
+/// its own `Toggle` branch: mark the keyed control invalid, and let the single
+/// error node the caller appends own the message.
 fn audit_slot(
   ctx : @ob.NativeFieldCtx[DeskMsg],
   model : @base.TextInputModel,
@@ -58,20 +108,42 @@ fn audit_slot(
     RawText(text) => text.length()
     _ => 0
   }
+  let theme = ctx.theme
+  let label = "\{ctx.label} [\{chars} chars, never stored]"
+  let border_c = if ctx.invalid { theme.border_error } else { theme.border }
+  let field = @element.text_input(
+      model.edit.edit,
+      es => lift(Edit(es)),
+      size_pt=theme.font_size_pt,
+      color=theme.text_primary,
+      overlay_style=theme.overlay_style,
+      on_submit=s => lift(Submit(s)),
+    )
+    .key(ctx.input_key)
+    .flex_grow(1.0)
+    .h_pt(34.0)
+    .padding(theme.padding_pt)
+    .radius(theme.radius_pt)
+    .bg(theme.bg_input)
+    .border(1.0, border_c)
+    .focus_outline(2.0, theme.focus_ring, offset_pt=2.0)
+    .ax_label(label)
+    .ax_invalid(ctx.invalid)
   @element.div()
   .col()
+  .w_pt(460.0)
   .gap(4.0)
   .child(
-    @base.text_input_view(
-      model,
-      lift,
-      ctx.theme,
-      ctx.input_key,
-      label="\{ctx.label} [\{chars} chars, never stored]",
-      error=ctx.error,
-      width_pt=460.0,
-    ),
+    @element.text(
+      label,
+      size_pt=theme.label_size_pt,
+      color=theme.text_muted,
+      wrap=false,
+    )
+    .flex_shrink(0.0)
+    .overflow(Clip),
   )
+  .child(@element.div().row().w(Pct(100.0)).gap(6.0).child(field))
 }
 
 ///|
@@ -87,7 +159,11 @@ fn task_card(
   @element.div()
   .key(4000UL + idx.to_uint64())
   .col()
-  .w_pt(262.0)
+  // Percentage rather than a fixed 262pt: a card one point wider than its
+  // column makes the list scroll *sideways*, which reads as a scrollable list
+  // while hiding nothing worth scrolling to.
+  .w(Pct(100.0))
+  .flex_shrink(0.0)
   .padding(10.0)
   .gap(4.0)
   .radius(8.0)
@@ -305,35 +381,89 @@ fn conflict_banner(
     ),
   )
   .child(
-    @base.row(
-      [
-        @base.button(
-          "Reload from Server",
-          ConflictReload,
-          theme,
-          2010UL,
-          disabled=!ready,
-        ),
-        @base.button(
-          "Keep Local Draft",
-          ConflictKeep,
-          theme,
-          2011UL,
-          primary=true,
-          disabled=!ready,
-        ),
-      ],
-      gap=8.0,
-    ),
+    // Until the snapshot lands both resolutions are disabled, so the pane needs
+    // a way out that does not depend on the read succeeding: a failed
+    // `tasks_get` used to leave all four buttons grey with the form still held
+    // by `PendingConflictUnresolved`.
+    if ready {
+      @base.row(
+        [
+          @base.button("Reload from Server", ConflictReload, theme, 2010UL),
+          @base.button(
+            "Keep Local Draft",
+            ConflictKeep,
+            theme,
+            2011UL,
+            primary=true,
+          ),
+        ],
+        gap=8.0,
+      )
+    } else {
+      @base.row(
+        [
+          @base.button(
+            "Retry Refresh",
+            ConflictRetryRefresh,
+            theme,
+            2012UL,
+            primary=true,
+          ),
+          @base.button("Cancel Conflict", ConflictCancel, theme, 2013UL),
+        ],
+        gap=8.0,
+      )
+    },
   )
 }
 
 ///|
+/// The recovery area for the one frozen write.
+///
+/// The buttons differ by reason, because the two reasons have different exits.
+/// An unknown outcome is what replay exists for: the same key either hits the
+/// stored receipt or lands for the first time, and either way the write happens
+/// once. A key already bound to *other* arguments can never carry this payload,
+/// so offering replay there is a loop -- the server refuses it for the same
+/// reason every time -- and the way out is a read.
+///
+/// Both reasons gain `Mark Reconciled`, which is the only button that closes the
+/// intent after the user has checked a read: `Reconcile (GET)` just fetches, and
+/// without a way to then say "I have seen it" the recovery area never closed and
+/// the form stayed locked.
 fn frozen_banner(
-  state : DeskState,
-  intent_id : UInt64,
+  record : FrozenRecord,
   theme : @base.Theme,
 ) -> @element.Element[DeskMsg] {
+  let (headline, detail) = match record.kind {
+    OutcomeUnknown =>
+      (
+        "Outcome unknown for intent #\{record.intent_id} (\{record.op})",
+        "The key \{record.key} stays frozen: the write may already have landed, so a new key could write it twice. Replay the same key, read the server and mark it reconciled, or abandon it.",
+      )
+    KeyCollision =>
+      (
+        "Key collision on intent #\{record.intent_id} (\{record.op})",
+        "The server holds key \{record.key} against a different payload, so this one can never be sent under it -- replaying would be refused again. Read the server to see what landed, then mark it reconciled or abandon it.",
+      )
+  }
+  let actions : Array[@element.Element[DeskMsg]] = []
+  if record.kind is OutcomeUnknown {
+    actions.push(
+      @base.button("Replay Same Key", ReplayFrozen, theme, 2020UL, primary=true),
+    )
+  }
+  actions.push(@base.button("Reconcile (GET)", ReconcileFrozen, theme, 2021UL))
+  actions.push(
+    @base.button(
+      "Mark Reconciled",
+      MarkReconciledFrozen,
+      theme,
+      2023UL,
+      primary=record.kind is KeyCollision,
+    ),
+  )
+  actions.push(@base.button("Abandon", AbandonFrozen, theme, 2022UL))
   @element.div()
   .col()
   .w_pt(480.0)
@@ -344,7 +474,7 @@ fn frozen_banner(
   .border(1.0, theme.border_error)
   .child(
     @element.text(
-      "Outcome unknown for intent #\{intent_id}",
+      headline,
       size_pt=theme.font_size_pt,
       color=theme.text_error,
       wrap=true,
@@ -352,7 +482,40 @@ fn frozen_banner(
   )
   .child(
     @element.text(
-      "The key \{state.last_key} stays frozen: the write may already have landed, so a new key could write it twice. Replay the same key, reconcile with a read, or abandon it.",
+      detail,
+      size_pt=theme.label_size_pt,
+      color=theme.text_primary,
+      wrap=true,
+    ),
+  )
+  .child(@base.row(actions, gap=8.0))
+}
+
+///|
+/// Shown when the open form edits a task the server no longer has.
+fn orphan_banner(
+  selected_id : String,
+  theme : @base.Theme,
+) -> @element.Element[DeskMsg] {
+  @element.div()
+  .col()
+  .w_pt(480.0)
+  .padding(12.0)
+  .gap(6.0)
+  .radius(8.0)
+  .bg(theme.bg_elevated)
+  .border(1.0, theme.border_error)
+  .child(
+    @element.text(
+      "\{selected_id} was deleted remotely - copy your draft or switch task",
+      size_pt=theme.font_size_pt,
+      color=theme.text_error,
+      wrap=true,
+    ),
+  )
+  .child(
+    @element.text(
+      "Your unsaved edits are kept here on purpose; nothing has overwritten them. Saving would be refused, because the task is gone -- copy anything you need, then Discard Draft.",
       size_pt=theme.label_size_pt,
       color=theme.text_primary,
       wrap=true,
@@ -360,17 +523,7 @@ fn frozen_banner(
   )
   .child(
     @base.row(
-      [
-        @base.button(
-          "Replay Same Key",
-          ReplayFrozen,
-          theme,
-          2020UL,
-          primary=true,
-        ),
-        @base.button("Reconcile (GET)", ReconcileFrozen, theme, 2021UL),
-        @base.button("Abandon", AbandonFrozen, theme, 2022UL),
-      ],
+      [@base.button("Discard Draft", DiscardDraft, theme, 2006UL)],
       gap=8.0,
     ),
   )
@@ -418,39 +571,35 @@ fn desk_view(state : DeskState) -> @element.Element[DeskMsg] {
     state.search.edit.committed_text(),
     state.status_filter,
   )
-  let filters : Array[@element.Element[DeskMsg]] = []
+  // Two rows, because the five filters are 377pt of buttons and the sidebar's
+  // content box is 264pt wide. NativeBit has no flex-wrap, so a single row did
+  // not wrap: `Blocked` and `Done` were simply laid out past the sidebar's right
+  // edge, unclickable and overlapping the detail pane.
+  let filter_rows : Array[@element.Element[DeskMsg]] = []
+  let row_a : Array[@element.Element[DeskMsg]] = []
+  let row_b : Array[@element.Element[DeskMsg]] = []
   for i, entry in status_filters() {
     let (label, value) = entry
-    filters.push(
-      @base.button(
-        label,
-        SetStatusFilter(value),
-        theme,
-        1100UL + i.to_uint64(),
-        primary=state.status_filter == value,
-      ),
-    )
-  }
-  let left : Array[@element.Element[DeskMsg]] = [
-    @base.text_input_view(
-      state.search,
-      ev => Search(ev),
+    let button = @base.button(
+      label,
+      SetStatusFilter(value),
       theme,
-      1010UL,
-      label="Search title or id",
-      show_clear=true,
-      width_pt=244.0,
-    ),
-    @base.row(filters, gap=4.0),
-    @element.text(
-      "\{shown.length()} of \{state.tasks.length()} tasks",
-      size_pt=theme.label_size_pt,
-      color=theme.text_muted,
-      wrap=false,
-    ),
-  ]
+      1100UL + i.to_uint64(),
+      primary=state.status_filter == value,
+    )
+    if i < FILTERS_PER_ROW {
+      row_a.push(button)
+    } else {
+      row_b.push(button)
+    }
+  }
+  filter_rows.push(@base.row(row_a, gap=4.0))
+  if !row_b.is_empty() {
+    filter_rows.push(@base.row(row_b, gap=4.0))
+  }
+  let cards : Array[@element.Element[DeskMsg]] = []
   for i, task in shown {
-    left.push(
+    cards.push(
       task_card(
         task,
         state.pane is EditTask && task.id == state.selected_id,
@@ -459,16 +608,62 @@ fn desk_view(state : DeskState) -> @element.Element[DeskMsg] {
       ),
     )
   }
+  // The cards scroll; the search box and the filters stay put.
+  //
+  // A node is a scroll container when it clips *and* its content is taller than
+  // its box (`nativebit/engine/runtime.mbt`), which is why the cards carry
+  // `flex_shrink(0)`: a column shrinks its children to fit by default, so
+  // without it twelve cards would compress to fill the box, nothing would
+  // overflow, and the pane would silently refuse to scroll.
+  let card_list = @element.div()
+    .key(SIDEBAR_LIST_KEY)
+    .col()
+    .w(Pct(100.0))
+    .flex_grow(1.0)
+    .flex_shrink(1.0)
+    .gap(8.0)
+    .overflow(Clip)
+    .children(cards)
+  let body_h = body_height_pt(state)
   let sidebar = @element.div()
     .col()
     .w_pt(284.0)
-    .h(Pct(100.0))
+    .flex_shrink(0.0)
+    .h_pt(body_h)
+    .overflow(Clip)
     .padding(10.0)
     .gap(8.0)
     .radius(10.0)
     .bg(theme.bg_input)
     .border(1.0, theme.border)
-    .children(left)
+    .child(
+      @base.text_input_view(
+        state.search,
+        ev => Search(ev),
+        theme,
+        1010UL,
+        label="Search title or id",
+        show_clear=true,
+        width_pt=244.0,
+      ).flex_shrink(0.0),
+    )
+    .child(
+      @element.div()
+      .col()
+      .w(Pct(100.0))
+      .gap(4.0)
+      .flex_shrink(0.0)
+      .children(filter_rows),
+    )
+    .child(
+      @element.text(
+        "\{shown.length()} of \{state.tasks.length()} tasks",
+        size_pt=theme.label_size_pt,
+        color=theme.text_muted,
+        wrap=false,
+      ).flex_shrink(0.0),
+    )
+    .child(card_list)
 
   // Right column: the full-widget form plus every recovery affordance.
   let detail : Array[@element.Element[DeskMsg]] = []
@@ -520,8 +715,9 @@ fn desk_view(state : DeskState) -> @element.Element[DeskMsg] {
           overlays.push(overlay)
         }
         detail.push(rendered.root)
-        let blocked = state.frozen_intent is Some(_) ||
-          draft.pending_conflict() is Some(_)
+        let blocked = state.frozen is Some(_) ||
+          draft.pending_conflict() is Some(_) ||
+          state.selected_orphaned
         let actions : Array[@element.Element[DeskMsg]] = [
           @base.button(
             "Save Task (PATCH)",
@@ -539,7 +735,7 @@ fn desk_view(state : DeskState) -> @element.Element[DeskMsg] {
               ConfirmDelete,
               theme,
               2002UL,
-              disabled=state.frozen_intent is Some(_),
+              disabled=state.frozen is Some(_) || state.selected_orphaned,
             ),
           )
           actions.push(@base.button("Cancel", CancelDelete, theme, 2003UL))
@@ -554,7 +750,24 @@ fn desk_view(state : DeskState) -> @element.Element[DeskMsg] {
             ),
           )
         }
+        // The way out of a draft that cannot be saved. Offered whenever there
+        // is something to discard, because being dirty is exactly what stops
+        // the user switching task.
+        if draft.is_locked() || state.selected_orphaned {
+          actions.push(
+            @base.button(
+              "Discard Draft",
+              DiscardDraft,
+              theme,
+              2005UL,
+              disabled=state.edit_is_frozen(),
+            ),
+          )
+        }
         detail.push(@base.row(actions, gap=8.0))
+        if state.selected_orphaned {
+          detail.push(orphan_banner(state.selected_id, theme))
+        }
         if draft.pending_conflict() is Some(conflict) {
           detail.push(conflict_banner(conflict, draft, updated_by, theme))
         }
@@ -615,7 +828,7 @@ fn desk_view(state : DeskState) -> @element.Element[DeskMsg] {
                 theme,
                 2031UL,
                 primary=true,
-                disabled=state.frozen_intent is Some(_),
+                disabled=state.frozen is Some(_),
               ),
             ],
             gap=8.0,
@@ -623,24 +836,42 @@ fn desk_view(state : DeskState) -> @element.Element[DeskMsg] {
         )
       }
   }
-  if state.frozen_intent is Some(intent_id) {
-    detail.push(frozen_banner(state, intent_id, theme))
+  if state.frozen is Some(record) {
+    detail.push(frozen_banner(record, theme))
   }
   detail.push(receipts_drawer(state, theme))
+  // Same deal on the right: the form, its recovery banners and an expanded
+  // receipts drawer are together far taller than 720pt, so the detail column
+  // clips and scrolls rather than pushing its own bottom off the window.
+  let detail_rows : Array[@element.Element[DeskMsg]] = detail.map(row => {
+    row.flex_shrink(0.0)
+  })
   let right = @element.div()
     .col()
     .flex_grow(1.0)
-    .h(Pct(100.0))
+    .h_pt(body_h)
+    .overflow(Clip)
     .padding(16.0)
-    .gap(12.0)
     .radius(10.0)
     .bg(theme.bg_input)
     .border(1.0, theme.border)
-    .children(detail)
+    .child(
+      @element.div()
+      .key(DETAIL_SCROLL_KEY)
+      .col()
+      .w(Pct(100.0))
+      .flex_grow(1.0)
+      .flex_shrink(1.0)
+      .gap(12.0)
+      .overflow(Clip)
+      .children(detail_rows),
+    )
   let body = @element.div()
     .row()
     .w(Pct(100.0))
+    .h_pt(body_h)
     .flex_grow(1.0)
+    .flex_shrink(0.0)
     .gap(14.0)
     .child(sidebar)
     .child(right)

@@ -231,8 +231,60 @@ fn register_routes(driver : @ob.BindingDriver) -> Unit {
 /// The exact command line an external agent pastes into Claude or Codex to mount
 /// this same database over STDIO MCP. Pure so the copy button and its test agree
 /// on one spelling.
+/// Wrap one argument so a POSIX shell reads it back verbatim.
+///
+/// The command this builds is copied to the clipboard for a human to paste into
+/// a shell, so a path is shell *source*, not data: a space splits it into two
+/// arguments and a `;` or a backtick runs whatever follows. Single quotes
+/// suppress every expansion a shell performs, which leaves exactly one character
+/// to handle -- the single quote itself, which cannot appear inside the
+/// quoting. `'\''` closes the string, emits an escaped quote and reopens it.
+///
+/// Applied unconditionally: quoting only when a path "looks dangerous" means the
+/// rule is a guess about shell grammar rather than a property of the output.
+fn posix_quote(value : String) -> String {
+  let out = StringBuilder()
+  out.write_char('\'')
+  for ch in value {
+    if ch == '\'' {
+      out.write_string("'\\''")
+    } else {
+      out.write_char(ch)
+    }
+  }
+  out.write_char('\'')
+  out.to_string()
+}
+
+///|
 fn stdio_mcp_command(server_bin : String, db_path : String) -> String {
-  "\{server_bin} --stdio --db \{db_path} --subject agent-stdio"
+  "\{posix_quote(server_bin)} --stdio --db \{posix_quote(db_path)} --subject agent-stdio"
+}
+
+///|
+/// Strip trailing slashes off the service origin.
+///
+/// Every path this client sends already starts with `/`, and both the REST
+/// transport and the SSE link join by plain concatenation, so a `--url` with a
+/// trailing slash would produce `//tasks` and `//events` -- a 404 on every read
+/// and a reconnect loop on the stream. Normalized once here, at the CLI
+/// boundary, because the origin is also the `IntentScope`'s `service_origin`:
+/// normalizing it further in would file receipts under two different scopes for
+/// what is one server.
+fn normalize_base_url(raw : String) -> String {
+  let chars : Array[Char] = []
+  for ch in raw {
+    chars.push(ch)
+  }
+  let mut end = chars.length()
+  while end > 0 && chars[end - 1] == '/' {
+    end -= 1
+  }
+  let out = StringBuilder()
+  for i in 0..<end {
+    out.write_char(chars[i])
+  }
+  out.to_string()
 }
 
 ///|

@@ -55,7 +55,10 @@ fn parse_cli(args : Array[String]) -> DeskArgs {
     }
     i += 1
   }
-  { url, db, server_bin, token, smoke, harness, }
+  // Normalized here and nowhere else: the origin reaches the REST transport, the
+  // SSE link and the `IntentScope` separately, so normalizing it at any of those
+  // three would leave the others disagreeing about what one server is called.
+  { url: normalize_base_url(url), db, server_bin, token, smoke, harness, }
 }
 
 ///|
@@ -85,7 +88,15 @@ fn main {
   let app : @element.App[DeskState, DeskMsg] = {
     update: desk_update,
     view: desk_view,
-    on_host: _ => None,
+    // The window size decides how tall the two scrolling panes are, so a resize
+    // has to reach the state or the panes keep the size they were built at.
+    on_host: signal => {
+      match signal {
+        ViewportChanged(_, h_px, scale) => Some(Viewport(h_px, scale))
+        AppearanceChanged(is_dark) => Some(SetDark(is_dark))
+        _ => None
+      }
+    },
   }
   // Zero-spin: the source does the transport, SSE and backoff work, and only
   // asks for a frame when something actually changed. `active` keeps the host's

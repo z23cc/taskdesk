@@ -297,12 +297,11 @@ fn SmokeRig::cross_process_checks(
   self.say("ARMED_DROP")
   ignore(desk_update(self.state, SubmitEdit))
   self.wait("the lost response to freeze the intent", 30_000UL, () => {
-    self.state.frozen_intent is Some(_)
+    self.state.frozen_intent() is Some(_)
   })
-  guard self.state.frozen_intent is Some(frozen_id) else {
-    fail("nothing froze")
-  }
-  let frozen_key = self.state.last_key
+  guard self.state.frozen is Some(frozen_record) else { fail("nothing froze") }
+  let frozen_id = frozen_record.intent_id
+  let frozen_key = frozen_record.key
   self.say(
     "AWAIT_RESTART intent=\{frozen_id} key=\{frozen_key} task=\{created.id}",
   )
@@ -347,7 +346,7 @@ fn SmokeRig::cross_process_checks(
   self.say("RESTARTED cache_rev=\{bumped.revision} by=\{bumped.updated_by}")
   ignore(desk_update(self.state, ReplayFrozen))
   self.wait("the replay to settle", 30_000UL, () => {
-    self.state.frozen_intent is None
+    self.state.frozen_intent() is None
   })
   guard self.state.driver.session().receipts.for_intent(
       frozen_id,

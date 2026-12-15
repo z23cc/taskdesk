@@ -170,7 +170,7 @@ test "desktop toggles are reversible and switching to create cancels delete conf
 
 ///|
 test "CopyMcpCommand reports the command even if the clipboard is unavailable" {
-  let command = "/tmp/taskdesk-server --stdio --db /tmp/taskdesk-test.db --subject agent-stdio"
+  let command = "'/tmp/taskdesk-server' --stdio --db '/tmp/taskdesk-test.db' --subject agent-stdio"
   for available in [true, false] {
     let copied = Ref("")
     let (state, _) = desk_test_state(copy_to_clipboard=text => {
@@ -250,7 +250,7 @@ test "a create receipt selects the task without inserting it into the list" {
     @ob.FakeReply::ok(created, status=201),
   )
   assert_true(request.verb is Post)
-  assert_true(state.status_line.contains("Created task"))
+  assert_true(state.status_line.contains("Created tsk_new"))
   assert_eq(state.selected_id, "tsk_new")
   assert_true(state.pane is EditTask)
   assert_eq(state.tasks, original_tasks)
@@ -290,7 +290,7 @@ test "a revision conflict fetches the selected task while keeping the user's dra
     fail("expected a conflict tied to the submitted intent")
   }
   assert_true(state.needs_conflict_refresh)
-  assert_true(state.frozen_intent is None)
+  assert_true(state.frozen_intent() is None)
   let read = deliver_reply(
     state,
     fake,
@@ -350,7 +350,7 @@ test "a 422 attaches field errors to the submitting form only" {
     assert_true(message.contains("Still needs review"))
     assert_true(other.is_empty())
     assert_true(state.status_line.contains("422"))
-    assert_true(state.frozen_intent is None)
+    assert_true(state.frozen_intent() is None)
   }
 }
 
@@ -373,7 +373,7 @@ test "a definite rejection surfaces the server reason and keeps the edit" {
   )
   assert_eq(state.status_line, "Rejected: task.not_found")
   assert_eq(state.edit_errors.summary_lines(), ["Task no longer exists"])
-  assert_true(state.frozen_intent is None)
+  assert_true(state.frozen_intent() is None)
   assert_true(state.pending_conflict_intent is None)
   let draft = state.driver.draft(state.edit_form_id).unwrap()
   assert_true(draft.field("/title") is Some(RawText("Keep my edits")))
@@ -390,7 +390,7 @@ test "a lost response freezes the intent and offers its replay key and reconcile
     @ob.FakeReply::Dropped(reason="reply cut"),
   )
   let intent = state.driver.session().intents
-    .get(state.frozen_intent.unwrap())
+    .get(state.frozen_intent().unwrap())
     .unwrap()
   assert_true(intent.status is PendingReconcile(..))
   assert_eq(request.header("Idempotency-Key"), Some(state.last_key))
@@ -408,7 +408,7 @@ test "a key collision exposes the frozen key without offering a revision conflic
   ignore(desk_update(state, SubmitEdit))
   let request = deliver_reply(state, fake, @ob.FakeReply::digest_mismatch())
   let intent = state.driver.session().intents
-    .get(state.frozen_intent.unwrap())
+    .get(state.frozen_intent().unwrap())
     .unwrap()
   assert_true(intent.status is KeyCollided)
   assert_eq(request.header("Idempotency-Key"), Some(state.last_key))
@@ -430,7 +430,7 @@ test "401 and 403 clear cached reads and surface revoked access while preserving
     ignore(desk_update(state, SubmitEdit))
     ignore(deliver_reply(state, fake, @ob.FakeReply::fault(fault)))
     assert_true(state.cached("tasks_list", "all") is None)
-    assert_true(state.frozen_intent is None)
+    assert_true(state.frozen_intent() is None)
     assert_true(
       state.status_line.contains("access revoked; cached reads cleared"),
     )
@@ -450,15 +450,15 @@ test "in-flight retries keep their key and freeze when the retry budget is exhau
     @ob.FakeReply::in_flight(retry_after_ms=25),
   )
   assert_true(state.status_line.contains("retrying the same key in 25ms"))
-  assert_true(state.frozen_intent is None)
+  assert_true(state.frozen_intent() is None)
   let start = now_ms()
   for round in 1UL..<=10UL {
     state.handle_events(state.driver.pump(fake, now_ms=start + round * 100UL))
-    if state.frozen_intent is Some(_) {
+    if state.frozen_intent() is Some(_) {
       break
     }
   }
-  assert_true(state.frozen_intent is Some(_))
+  assert_true(state.frozen_intent() is Some(_))
   assert_true(state.status_line.contains("In-flight retries exhausted"))
   let started = fake.started()
   assert_true(started.length() > 2)

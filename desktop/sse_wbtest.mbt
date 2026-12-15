@@ -182,3 +182,90 @@ test "unavailable keeps the watermark and cursor and only requests a redraw" {
   assert_true(out.redraw)
   assert_true(link.note.contains("unavailable"))
 }
+
+///|
+test "the stream URL never doubles its separator on a trailing slash" {
+  // `//events` is a 404, and a 404 is not an auth refusal, so the link would
+  // have climbed the backoff ladder forever while the badge said "Reconnecting".
+  for
+    origin in [
+      "http://127.0.0.1:8787", "http://127.0.0.1:8787/", "http://127.0.0.1:8787///",
+    ] {
+    let link = SseLink::new(origin, "human-alice")
+    defer link.dispose()
+    assert_eq(link.url, "http://127.0.0.1:8787/events")
+  }
+}
+
+///|
+test "the client's cursor is adopted once, not re-applied every tick" {
+  let link = SseLink::new("http://127.0.0.1:1", "human-alice")
+  defer link.dispose()
+  // The client's `last_event_id()` persists between ticks. Re-assigning it
+  // every tick overwrote the restart point a `resync` had supplied in its
+  // `data` on the tick before, silently resuming from a cursor the server had
+  // already told us was unusable.
+  assert_true(link.adopt_cursor(Some("12")))
+  assert_eq(link.resume_id, Some("12"))
+  // Same value, next tick: not news, so nothing moves.
+  assert_false(link.adopt_cursor(Some("12")))
+  let out = SseOutcome::new()
+  link.absorb(Some("resync"), "{\"seq\":50}", out)
+  assert_eq(link.resume_id, Some("50"))
+  // The stale client id is still "12" on the following tick and must not win.
+  assert_false(link.adopt_cursor(Some("12")))
+  assert_eq(link.resume_id, Some("50"))
+  // A genuinely new id does.
+  assert_true(link.adopt_cursor(Some("51")))
+  assert_eq(link.resume_id, Some("51"))
+}
+
+///|
+test "an empty event id clears the cursor instead of being ignored" {
+  let link = SseLink::new("http://127.0.0.1:1", "human-alice")
+  defer link.dispose()
+  link.resume_id = Some("12")
+  link.observed_event_id = Some("12")
+  // An empty `id:` is the server explicitly clearing the cursor, which is not
+  // the same as having no opinion about it.
+  assert_false(link.adopt_cursor(Some("")))
+  assert_eq(link.resume_id, None)
+}
+
+///|
+test "connect forgets the observed id so its own clear is not read as news" {
+  let link = SseLink::new("http://127.0.0.1:1", "human-alice")
+  defer link.dispose()
+  ignore(link.adopt_cursor(Some("12")))
+  link.open()
+  // `connect` clears the client's id. Had `open` not forgotten what it last
+  // saw, the next tick would read `None` as a change and wipe the resume point
+  // the reconnect is carrying.
+  assert_eq(link.observed_event_id, None)
+  assert_eq(link.resume_id, Some("12"))
+  assert_false(link.adopt_cursor(None))
+  assert_eq(link.resume_id, Some("12"))
+}
+
+///|
+test "a gap stops costing a full reload once the stream hands out a new id" {
+  let link = SseLink::new("http://127.0.0.1:1", "human-alice")
+  defer link.dispose()
+  link.phase = Live
+  link.distrust_cursor = true
+  // The reload the gap forced has happened; this id is a restart point taken
+  // after it, so the gap is no longer a reason to throw the cursor away. Without
+  // this the session paid a full reload on every later reconnect.
+  assert_true(link.adopt_cursor(Some("77")))
+  assert_false(link.distrust_cursor)
+  assert_eq(link.resume_id, Some("77"))
+
+  // While the stream is *not* live the gap still stands: a reconnect has to
+  // start clean, because the id was handed out before the reload.
+  let reconnecting = SseLink::new("http://127.0.0.1:1", "human-alice")
+  defer reconnecting.dispose()
+  reconnecting.phase = Waiting(0UL)
+  reconnecting.distrust_cursor = true
+  assert_true(reconnecting.adopt_cursor(Some("77")))
+  assert_true(reconnecting.distrust_cursor)
+}

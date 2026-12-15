@@ -153,16 +153,36 @@ Point it at the same `--db` file the HTTP server uses; both processes write thro
 ```sh
 bash scripts/run.sh                 # build everything, start a server, open TaskDesk.app
 bash scripts/run.sh --smoke         # headless self-check (no window, no proxy)
+bash scripts/run.sh --bundle-only   # build and ad-hoc sign the .app, run nothing
 bash scripts/run.sh --url http://127.0.0.1:8787   # attach to a server already running
 ```
 
 An interactive launch is wrapped as `_build/macos/TaskDesk.app`
-(`dev.z23cc.taskdesk`); `--smoke` runs the bare binary. The client takes
-`--url`, `--db`, `--server-bin`, `--token` (default `human-alice`) and `--smoke`.
+(`dev.z23cc.taskdesk`) and ad-hoc signed, so the bundle keeps one code identity
+across rebuilds and the keychain and accessibility grants a tester gives it
+survive; `--smoke` runs the bare binary. The client takes `--url`, `--db`,
+`--server-bin`, `--token` (default `human-alice`) and `--smoke`.
+
+`run.sh` runs the app as a background child and traps `EXIT INT TERM HUP`, so a
+Ctrl-C or a `kill` takes the server down with it. `exec`ing the app, or running
+it in the foreground, leaves the server for launchd to adopt — bash runs no trap
+while it waits on a foreground child.
 
 `Copy STDIO MCP Cmd` in the top bar puts
-`<server_bin> --stdio --db <db_path> --subject agent-stdio` on the clipboard, which is
-exactly the command an external agent needs to join the same database.
+`'<server_bin>' --stdio --db '<db_path>' --subject agent-stdio` on the clipboard,
+which is exactly the command an external agent needs to join the same database.
+Both arguments are POSIX single-quoted, unconditionally: the line is pasted into
+a shell, so a space in a path would otherwise make `--db` name a different file.
+
+`--url` is normalized once, at the CLI boundary: the REST transport, the change
+stream and the `IntentScope` all join paths by concatenation, so a trailing
+slash would ask for `//tasks` and `//events` and file receipts under a second
+spelling of one server.
+
+Both columns clip and scroll. A node scrolls here when it clips *and* its content
+is larger than its box, so the panes are given an explicit height from the live
+window size — a percentage height does not clamp a flex item to its parent, and
+the columns simply grew past the bottom of the window instead.
 
 The window polls on a 16 ms capped wait while the change stream is live or waiting to
 reconnect. SSE bytes arrive on a background thread and cannot wake the UI as OS input
@@ -177,10 +197,11 @@ cd spec   && moon check --deny-warn --target native   && moon test --deny-warn -
           && moon check --deny-warn --target wasm-gc  && moon test --deny-warn --target wasm-gc
 cd server && moon check --deny-warn --target native   && moon test --deny-warn --target native
           && moon build --deny-warn --target native
-# `moon fmt` is scoped to `.`: unscoped it formats every workspace member, which would
-# write into the sibling `op_binding` and `nativebit` checkouts.
-cd desktop && moon info && moon fmt . && moon check --deny-warn --target native .
+# `moon info` and `moon fmt` are scoped to `.`: unscoped they walk every workspace
+# member, which would reformat and rewrite `pkg.generated.mbti` in the sibling
+# `op_binding` and `nativebit` checkouts.
+cd desktop && moon info . && moon fmt . && moon check --deny-warn --target native .
           && moon test --target native . && moon build --target native .
 python3 scripts/verify_e2e.py           # standard library only, no third-party packages
-python3 scripts/verify_desktop_e2e.py   # the desktop's 7 checks, real processes throughout
+python3 scripts/verify_desktop_e2e.py   # the desktop's 11 checks, real processes throughout
 ```
