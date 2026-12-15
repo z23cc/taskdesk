@@ -177,6 +177,47 @@ fn sse_change_summary(data : String) -> String {
 }
 
 ///|
+fn SseLink::absorb(
+  self : SseLink,
+  name : String?,
+  data : String,
+  out : SseOutcome,
+) -> Unit {
+  match name {
+    Some("changed") => {
+      if sse_event_seq(data) is Some(seq) {
+        self.last_seq = seq
+      }
+      out.refresh_list = true
+      out.redraw = true
+      out.last_change = sse_change_summary(data)
+      self.note = out.last_change
+    }
+    Some("resync") => {
+      // The server says our cursor is unusable or too far behind. The id it
+      // carries is a valid restart point, but the gap before it is not
+      // recoverable from the stream, so the list is reloaded in full.
+      if sse_event_seq(data) is Some(seq) {
+        self.last_seq = seq
+        self.resume_id = Some(seq)
+      } else {
+        self.distrust_cursor = true
+      }
+      out.refresh_list = true
+      out.full_reload = true
+      out.redraw = true
+      self.note = "resync: reloading the full task list"
+    }
+    Some("unavailable") => {
+      // No `id:` on this frame, so the cursor we already hold stays valid.
+      self.note = "server store unavailable; retrying"
+      out.redraw = true
+    }
+    _ => ()
+  }
+}
+
+///|
 /// Drain the queue, fold every frame into the link, then advance the connection
 /// state machine. Called from the window source and from the smoke run's own
 /// loop, so both exercise the same code.
@@ -199,38 +240,7 @@ fn SseLink::tick(self : SseLink, now_ms : UInt64) -> SseOutcome {
     self.resume_id = Some(id)
   }
   for event in frames {
-    match event.event {
-      Some("changed") => {
-        if sse_event_seq(event.data) is Some(seq) {
-          self.last_seq = seq
-        }
-        out.refresh_list = true
-        out.redraw = true
-        out.last_change = sse_change_summary(event.data)
-        self.note = out.last_change
-      }
-      Some("resync") => {
-        // The server says our cursor is unusable or too far behind. The id it
-        // carries is a valid restart point, but the gap before it is not
-        // recoverable from the stream, so the list is reloaded in full.
-        if sse_event_seq(event.data) is Some(seq) {
-          self.last_seq = seq
-          self.resume_id = Some(seq)
-        } else {
-          self.distrust_cursor = true
-        }
-        out.refresh_list = true
-        out.full_reload = true
-        out.redraw = true
-        self.note = "resync: reloading the full task list"
-      }
-      Some("unavailable") => {
-        // No `id:` on this frame, so the cursor we already hold stays valid.
-        self.note = "server store unavailable; retrying"
-        out.redraw = true
-      }
-      _ => ()
-    }
+    self.absorb(event.event, event.data, out)
   }
 
   // A dropped event is a gap exactly like a `resync`, and the resume point can

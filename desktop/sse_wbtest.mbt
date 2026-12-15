@@ -116,3 +116,69 @@ test "a reconnect fires exactly when it falls due" {
   assert_true(link.phase is Connecting)
   link.dispose()
 }
+
+///|
+test "changed advances the displayed watermark and asks for a list refresh" {
+  let link = SseLink::new("http://127.0.0.1:1", "human-alice")
+  defer link.dispose()
+  link.last_seq = "41"
+  link.resume_id = Some("43")
+  let out = SseOutcome::new()
+  let data =
+    #|{"seq":42,"kind":"updated","task_id":"tsk_a","revision":3,"actor":"agent-stdio"}
+  link.absorb(Some("changed"), data, out)
+  assert_eq(link.last_seq, "42")
+  assert_eq(link.resume_id, Some("43"))
+  assert_true(out.refresh_list)
+  assert_false(out.full_reload)
+  assert_true(out.redraw)
+  assert_eq(out.last_change, "updated tsk_a -> r3 by agent-stdio")
+}
+
+///|
+test "resync overrides the transport cursor with the restart point from data" {
+  let link = SseLink::new("http://127.0.0.1:1", "human-alice")
+  defer link.dispose()
+  link.resume_id = Some("41")
+  let out = SseOutcome::new()
+  link.absorb(Some("resync"), "{\"seq\":50}", out)
+  assert_eq(link.last_seq, "50")
+  assert_eq(link.resume_id, Some("50"))
+  assert_false(link.distrust_cursor)
+  assert_true(out.full_reload)
+  assert_true(out.refresh_list)
+  assert_true(out.redraw)
+}
+
+///|
+test "resync without a watermark marks the resume cursor untrustworthy" {
+  let link = SseLink::new("http://127.0.0.1:1", "human-alice")
+  defer link.dispose()
+  link.resume_id = Some("41")
+  let out = SseOutcome::new()
+  link.absorb(Some("resync"), "{}", out)
+  assert_true(link.distrust_cursor)
+  assert_true(out.full_reload)
+  assert_true(out.refresh_list)
+}
+
+///|
+test "unavailable keeps the watermark and cursor and only requests a redraw" {
+  let link = SseLink::new("http://127.0.0.1:1", "human-alice")
+  defer link.dispose()
+  link.last_seq = "41"
+  link.resume_id = Some("41")
+  let out = SseOutcome::new()
+  link.absorb(
+    Some("unavailable"),
+    "{\"code\":\"task.storage_unavailable\"}",
+    out,
+  )
+  assert_eq(link.last_seq, "41")
+  assert_eq(link.resume_id, Some("41"))
+  assert_false(link.distrust_cursor)
+  assert_false(out.refresh_list)
+  assert_false(out.full_reload)
+  assert_true(out.redraw)
+  assert_true(link.note.contains("unavailable"))
+}

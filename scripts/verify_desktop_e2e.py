@@ -427,6 +427,10 @@ def run(tmp):
         assert (row[1], row[2], row[3]) == ("in_progress", 2, 1), row
         assert_no_audit_plaintext(db)
         with sql(db) as connection:
+            columns = connection.execute("PRAGMA table_xinfo(tasks)").fetchall()
+            assert columns and all(
+                column[1].casefold() != "audit_note" for column in columns
+            ), columns
             payloads = connection.execute(
                 "SELECT payload_json FROM idempotency_receipts"
             ).fetchall()
@@ -434,8 +438,8 @@ def run(tmp):
             assert "audit_note" not in payload, payload
         checks.append(
             f"2. all five controls created {task_id} (status={row[1]} priority={row[2]}"
-            " needs_review=1) with no audit_note plaintext in the snapshot, the"
-            " receipts or any SQLite file"
+            " needs_review=1); tasks has no audit_note column and the note is"
+            " absent from the snapshot, receipts and SQLite files"
         )
 
         # (3) The cross-field 422 reaches the accessibility tree.
@@ -543,18 +547,27 @@ def run(tmp):
             duplicates = connection.execute(
                 "SELECT COUNT(*) FROM tasks WHERE title = ?", (REPLAY_TITLE,)
             ).fetchone()[0]
-        assert duplicates == 0, "the replay wrote the lost task a second time"
-        with sql(db) as connection:
             rows = connection.execute(
                 "SELECT COUNT(*) FROM tasks WHERE id = ?", (task_id,)
             ).fetchone()[0]
+            updates = connection.execute(
+                "SELECT revision, actor FROM change_log"
+                " WHERE task_id = ? AND kind = 'updated' AND revision >= ?"
+                " ORDER BY seq",
+                (task_id, lost_revision),
+            ).fetchall()
+        assert duplicates == 0, "the replay wrote the lost task a second time"
         assert rows == 1, rows
+        assert updates == [
+            (lost_revision, "human-alice"),
+            (bump["revision"], "agent-stdio"),
+        ], updates
         checks.append(
             f"6. the proxy cut one committed reply (r{lost_revision}); the desktop froze"
             f" key {frozen_key}, survived a SIGKILL and restart, and replayed that"
             f" key to the same stored receipt (r{replayed['receipt_rev']}) while the"
-            f" live cache stayed at r{replayed['cache_rev']} -- one task row, one"
-            " receipt, no duplicate write"
+            f" live cache stayed at r{replayed['cache_rev']}; one receipt and one"
+            " change_log entry for the lost write"
         )
         assert restarted["cache_rev"] == str(bump["revision"]), restarted
 

@@ -45,6 +45,7 @@ struct DeskState {
   base_url : String
   db_path : String
   server_bin : String
+  copy_to_clipboard : (String) -> Bool
   driver : @ob.BindingDriver
   pool : @ob_macos.ClientPool
   sse : SseLink
@@ -906,7 +907,7 @@ fn desk_update(state : DeskState, msg : DeskMsg) -> DeskState {
     }
     CopyMcpCommand => {
       let command = stdio_mcp_command(state.server_bin, state.db_path)
-      if @macos.clipboard_set_text(command) {
+      if (state.copy_to_clipboard)(command) {
         state.status_line = "Copied to the clipboard: \{command}"
       } else {
         state.status_line = "Could not reach the clipboard; the command is \{command}"
@@ -929,6 +930,7 @@ fn build_state(
   server_bin~ : String,
   token~ : String,
   trace~ : Bool,
+  copy_to_clipboard~ : (String) -> Bool = @macos.clipboard_set_text,
 ) -> DeskState {
   let update_contract = task_update_contract()
   let create_contract = task_create_contract()
@@ -965,6 +967,7 @@ fn build_state(
     base_url,
     db_path,
     server_bin,
+    copy_to_clipboard,
     driver,
     pool: @ob_macos.ClientPool::new(capacity=4, base_url~),
     sse: SseLink::new(base_url, token),
