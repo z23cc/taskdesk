@@ -208,6 +208,35 @@ async test "ping is public and a reader can replay SSE changes over real TCP" {
     assert_true(text.contains("event: changed"))
     assert_true(text.contains("\"kind\":\"created\""))
     assert_true(text.contains("\"actor\":\"human-alice\""))
+
+    // An unusable cursor is a gap the client must close with a full reload.
+    let (bogus, bogus_stream) = @ahttp.get_stream(base + "/events", headers={
+      "Authorization": "Bearer reader",
+      "Last-Event-ID": "not-a-sequence",
+    })
+    defer bogus_stream.close()
+    assert_eq(bogus.code, 200)
+    let bogus_frame = @async.with_timeout_opt(3_000, () => {
+      bogus_stream.read_until("\n\n")
+    })
+    guard bogus_frame is Some(Some(bogus_text)) else {
+      fail("no SSE frame arrived for an invalid cursor")
+    }
+    assert_true(bogus_text.contains("event: resync"))
+    assert_true(bogus_text.contains("\"reason\":\"cursor_invalid\""))
+
+    // An *empty* cursor is not a gap: a client that has never connected starts at
+    // the current watermark and must not be told to resync.
+    let (empty, empty_stream) = @ahttp.get_stream(base + "/events", headers={
+      "Authorization": "Bearer reader",
+      "Last-Event-ID": "",
+    })
+    defer empty_stream.close()
+    assert_eq(empty.code, 200)
+    assert_true(
+      @async.with_timeout_opt(1_000, () => empty_stream.read_until("\n\n"))
+      is None,
+    )
     server.close()
     serving.wait()
   })

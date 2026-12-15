@@ -88,7 +88,8 @@ response body or receipt payload.
 Server-Sent Events over the committed `change_log`, with a 15 s `:` keep-alive.
 
 - Resume with the `Last-Event-ID` header (preferred) or a `?since=<seq>` query parameter.
-- With neither, the stream starts at the current watermark and only reports what happens next.
+- With neither — or with an empty one — the stream starts at the current watermark and only reports
+  what happens next. A client that has never connected has no gap to close.
 - `event: changed`, `id: <seq>`, `data: {"seq","kind","task_id","revision","actor","created_at"}`
   where `kind` is `created` \| `updated` \| `deleted`.
 - `event: resync`, `data: {"seq","reason"}` when the cursor is unusable (`cursor_invalid`,
@@ -130,6 +131,6 @@ cd spec   && moon check --deny-warn --target native   && moon test --deny-warn -
           && moon check --deny-warn --target js       && moon test --deny-warn --target js
           && moon check --deny-warn --target wasm-gc  && moon test --deny-warn --target wasm-gc
 cd server && moon check --deny-warn --target native   && moon test --deny-warn --target native
-          && moon build --deny-warn --target native cmd/main
-python3 scripts/verify_e2e.py
+          && moon build --deny-warn --target native
+python3 scripts/verify_e2e.py   # standard library only, no third-party packages
 ```

@@ -22,7 +22,9 @@ pub const SSE_MAX_CATCHUP : Int64 = 500L
 ///|
 /// Where a subscriber asked to resume from.
 priv enum Cursor {
-  /// No `Last-Event-ID` and no `since`: start at the current watermark.
+  /// Absent or empty: start at the current watermark and report only what
+  /// happens next. A client that has never connected has nothing to catch up on,
+  /// so this is not a gap and must not trigger a resync.
   Latest
   /// A well-formed sequence number.
   At(Int64)
@@ -31,12 +33,12 @@ priv enum Cursor {
 }
 
 ///|
-/// Parse a decimal sequence number. Anything else -- empty, signed, padded with
-/// junk, or wider than `Int64` -- is `Invalid` rather than silently clamped.
+/// Parse a decimal sequence number. A signed, junk-padded or over-wide value is
+/// `Invalid` rather than silently clamped; an empty value means "no cursor".
 fn parse_cursor(raw : String) -> Cursor {
   let text = raw.trim().to_owned()
   if text.is_empty() {
-    return Invalid
+    return Latest
   }
   if text.length() > 18 {
     return Invalid

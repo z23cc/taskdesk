@@ -8,7 +8,11 @@ import {
 
 supported_targets = "+native"
 
-pkgtype(kind: "library")
+// `foreign_library`, not `library`: this package carries native link flags so its
+// own tests and every dependent test binary can resolve the libsqlite3 symbols,
+// and `library` would additionally make `moon build` try to link it as an
+// executable and fail on a missing `_main`.
+pkgtype(kind: "foreign_library")
 
 options(
   link: { "native": { "cc-link-flags": "-lsqlite3" } },
