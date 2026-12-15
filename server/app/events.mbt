@@ -33,23 +33,22 @@ priv enum Cursor {
 }
 
 ///|
-/// Parse a decimal sequence number. A signed, junk-padded or over-wide value is
-/// `Invalid` rather than silently clamped; an empty value means "no cursor".
-fn parse_cursor(raw : String) -> Cursor {
-  let text = raw.trim().to_owned()
-  if text.is_empty() {
-    return Latest
-  }
-  if text.length() > 18 {
-    return Invalid
-  }
+/// Parse a decimal sequence number. A signed or junk-padded value is `Invalid`
+/// rather than silently clamped, and so is one that cannot fit in `Int64` -- the
+/// check is exact, so every representable sequence number and any number of
+/// leading zeros still parse.
+fn parse_cursor(text : String) -> Cursor {
   let mut acc = 0L
   for ch in text {
     let code = ch.to_int()
     if code < '0'.to_int() || code > '9'.to_int() {
       return Invalid
     }
-    acc = acc * 10L + (code - '0'.to_int()).to_int64()
+    let digit = (code - '0'.to_int()).to_int64()
+    if acc > (@int64.MAX_VALUE - digit) / 10L {
+      return Invalid
+    }
+    acc = acc * 10L + digit
   }
   At(acc)
 }
@@ -57,14 +56,26 @@ fn parse_cursor(raw : String) -> Cursor {
 ///|
 /// `Last-Event-ID` wins over the `since` query parameter: a reconnecting client
 /// resends the header automatically, and it reflects what it actually received.
+///
+/// An *empty* header is not a cursor at all, though. Browsers and proxies send
+/// `Last-Event-ID:` with no value on a first connection, and treating that as a
+/// present-but-unusable cursor would both shadow an explicit `?since=` and answer
+/// a resync to a client that has no gap to close.
 fn request_cursor(req : @wb.HttpRequest) -> Cursor {
-  if req.header("last-event-id") is Some(raw) {
-    return parse_cursor(raw)
+  let header = match req.header("last-event-id") {
+    Some(raw) => raw.trim().to_owned()
+    None => ""
+  }
+  if !header.is_empty() {
+    return parse_cursor(header)
   }
   for pair in req.query {
     let (name, value) = pair
     if name == "since" {
-      return parse_cursor(value)
+      let since = value.trim().to_owned()
+      if !since.is_empty() {
+        return parse_cursor(since)
+      }
     }
   }
   Latest
@@ -157,17 +168,40 @@ pub fn register_events_route(router : @wb.Router[@db.TaskSqliteStore]) -> Unit {
       access=Authenticated(["tasks:read"]),
       handler=(store, _principal, req, _params) => {
         let requested = request_cursor(req)
-        let reader = store.open_changes() catch {
-          _ =>
-            return @wb.HttpResponse::problem(
-              @wb.Fault::transient(
-                code="task.storage_unavailable",
-                message="The SQLite task store is temporarily unavailable.",
-                hint="Retry the subscription; GET /ping reports service liveness.",
-              ),
-            )
-        }
+        // The reader is opened *inside* the producer, not here. Returning the
+        // response does not guarantee the producer ever runs -- a client that
+        // resets the connection during the response handshake makes the runtime
+        // skip it -- and a reader opened out here would then never reach its
+        // `defer`, stranding one `sqlite3*` and its descriptors for the life of
+        // the process.
         @wb.HttpResponse::sse(sink => {
+          let reader = store.open_changes() catch {
+            _ => {
+              // The 200 and its headers are already on the wire by the time the
+              // producer runs, so a problem document is no longer possible. Say
+              // so in band -- and carry no `id`, which would otherwise overwrite
+              // the client's resume cursor with a sequence it never received.
+              sink.write(
+                @wb.SseEvent::new(
+                  Json::object({
+                    "code": Json::string("task.storage_unavailable"),
+                    "message": Json::string(
+                      "The SQLite task store is temporarily unavailable.",
+                    ),
+                    "hint": Json::string(
+                      "Reconnect to resubscribe; GET /ping reports service liveness.",
+                    ),
+                  }).stringify(),
+                  // Not `error`: that is `EventSource`'s own built-in event, and
+                  // a browser client would deliver this payload to `onerror`
+                  // mixed in with transport failures it must handle differently.
+                  event="unavailable",
+                ).encode(),
+              )
+              sink.flush()
+              return
+            }
+          }
           defer reader.close()
           @rt.run_sse_with_heartbeat(sink, heartbeat_ms=SSE_HEARTBEAT_MS, s => {
             stream_changes(reader, store.hub(), s, requested)

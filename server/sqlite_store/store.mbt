@@ -35,7 +35,7 @@ const SCHEMA_DDL : String =
   #|  priority     INTEGER NOT NULL CHECK(priority BETWEEN 1 AND 5),
   #|  needs_review INTEGER NOT NULL CHECK(needs_review IN (0, 1)),
   #|  revision     INTEGER NOT NULL CHECK(revision >= 1),
-  #|  updated_by   TEXT NOT NULL,
+  #|  updated_by   TEXT NOT NULL CHECK(length(updated_by) BETWEEN 1 AND 64),
   #|  updated_at   INTEGER NOT NULL
   #|);
   #|CREATE TABLE IF NOT EXISTS idempotency_receipts(
@@ -54,10 +54,9 @@ const SCHEMA_DDL : String =
   #|  kind         TEXT NOT NULL CHECK(kind IN ('created','updated','deleted')),
   #|  task_id      TEXT NOT NULL,
   #|  revision     INTEGER NOT NULL,
-  #|  actor        TEXT NOT NULL,
+  #|  actor        TEXT NOT NULL CHECK(length(actor) BETWEEN 1 AND 64),
   #|  created_at   INTEGER NOT NULL
   #|);
-  #|CREATE INDEX IF NOT EXISTS change_log_seq_idx ON change_log(seq);
 
 ///|
 /// Seeded once into an empty database so a fresh checkout has something real to
@@ -199,12 +198,24 @@ pub impl @wb.IdempotencyStore for TaskSqliteStore with fn complete(
   }
   self.pending = None
   defer td_sqlite_close(tx.db)
-  guard td_sqlite_get_autocommit(tx.db) == 0 else {
-    raise @api.TaskError::StorageUnavailable
-  }
   let (status, payload) = match stored.outcome {
     Succeeded(v) => ("ok", v.stringify())
     OutputContractViolation => ("violation", "null")
+  }
+  if stored.outcome is OutputContractViolation {
+    // The handler returned a value its own output schema rejects, so whatever it
+    // wrote is unreadable by every reader of this contract: committing it would
+    // poison `tasks_list` for good. Drop the handler's writes first, then record
+    // the receipt alone in a clean transaction so the key stays claimed, and wake
+    // nobody -- there is no committed change to report.
+    if td_sqlite_get_autocommit(tx.db) == 0 {
+      exec_sql(tx.db, "ROLLBACK")
+    }
+    exec_sql(tx.db, "BEGIN IMMEDIATE")
+  } else {
+    guard td_sqlite_get_autocommit(tx.db) == 0 else {
+      raise @api.TaskError::StorageUnavailable
+    }
   }
   let params = scope_params(tx.lease.scope)
   params.push(Text(tx.digest))
@@ -218,10 +229,12 @@ pub impl @wb.IdempotencyStore for TaskSqliteStore with fn complete(
     expect_changes=1,
   )
   exec_sql(tx.db, "COMMIT")
-  // Only a committed transaction may wake subscribers: waking earlier would make
-  // a subscriber read `change_log` before the rows are visible and silently fall
-  // back to its 250 ms probe.
-  self.hub.notify()
+  if stored.outcome is Succeeded(_) {
+    // Only a committed business change may wake subscribers: waking earlier would
+    // make a subscriber read `change_log` before the rows are visible and silently
+    // fall back to its 250 ms probe.
+    self.hub.notify()
+  }
 }
 
 ///|
@@ -231,7 +244,11 @@ pub impl @wb.IdempotencyStore for TaskSqliteStore with fn abort(self, lease) {
   }
   self.pending = None
   defer td_sqlite_close(tx.db)
-  exec_sql(tx.db, "ROLLBACK")
+  // SQLite rolls a transaction back itself on some errors. Rolling back again
+  // would raise and mask the business fault that got us here.
+  if td_sqlite_get_autocommit(tx.db) == 0 {
+    exec_sql(tx.db, "ROLLBACK")
+  }
 }
 
 ///|

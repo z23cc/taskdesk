@@ -6,8 +6,11 @@ import json
 import os
 import re
 import select
+import shutil
 import signal
+import socket
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -88,19 +91,85 @@ def request(port, method, path, expected, *, body=None, key=None, token="human-a
 
 
 @contextmanager
-def subscribe(port, last_id=None):
+def subscribe(port, last_id=None, path="/events"):
     headers = {"Authorization": "Bearer reader", "Accept": "text/event-stream"}
     if last_id is not None:
         headers["Last-Event-ID"] = str(last_id)
     with closing(
         http.client.HTTPConnection("127.0.0.1", port, timeout=TIMEOUT)
     ) as connection:
-        connection.request("GET", "/events", headers=headers)
+        connection.request("GET", path, headers=headers)
         sock = connection.sock
         with connection.getresponse() as response:
             assert response.status == 200, response.status
             assert response.getheader("Content-Type").startswith("text/event-stream")
             yield response, sock
+
+
+def db_descriptors(pid, db):
+    """Count the server's open descriptors on this database and its WAL files."""
+    listing = subprocess.run(
+        ["lsof", "-p", str(pid), "-Fn"], capture_output=True, text=True
+    )
+    names = [line for line in listing.stdout.splitlines() if line.startswith("n")]
+    assert names, f"lsof reported no open files for pid {pid}"
+    # The server's own stderr log sits beside the database and shares its name.
+    return sum(1 for name in names if db.name in name and not name.endswith(".log"))
+
+
+def reset_during_handshake(port, count=120):
+    """Send `GET /events` and answer the response with an RST, not a FIN.
+
+    A client that disappears this early makes the runtime skip the SSE producer
+    entirely, so anything the handler opened before returning the response is
+    never closed. The window closes once the response headers are out: measured
+    against the unfixed server, an immediate reset stranded a connection about 4%
+    of the time and a reset delayed by even half a millisecond never did. Hence
+    the count, and hence no delay here.
+    """
+    for _ in range(count):
+        sock = socket.create_connection(("127.0.0.1", port), timeout=TIMEOUT)
+        with closing(sock):
+            sock.setsockopt(
+                socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+            )
+            sock.sendall(
+                b"GET /events HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Authorization: Bearer reader\r\n"
+                b"Accept: text/event-stream\r\n\r\n"
+            )
+
+
+def reject_invalid_subject(directory, env):
+    """`--subject` the contract cannot carry must stop the launch, not truncate."""
+    longest = "y" * 64
+    for label, subject in [
+        ("blank", ""),
+        ("whitespace", "   "),
+        ("too-long", "z" * 65),
+    ]:
+        db = directory / f"subject-{label}.db"
+        done = subprocess.run(
+            [str(BINARY), "--stdio", "--db", str(db), "--subject", subject],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+        )
+        assert done.returncode == 2, (label, done.returncode, done.stderr)
+        assert "--subject must be 1 to 64 characters" in done.stderr, done.stderr
+        assert not db.exists(), f"a {label} subject still created {db}"
+    db = directory / "subject-longest.db"
+    done = subprocess.run(
+        [str(BINARY), "--stdio", "--db", str(db), "--subject", longest],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+    )
+    assert done.returncode == 0, (done.returncode, done.stderr)
+    assert db.exists(), "the longest representable subject was refused"
 
 
 def changed(stream, deadline, *, seq, task_id, revision, actor, kind):
@@ -261,6 +330,16 @@ def run_suite(db, env):
             len(listed["items"]) == 3
             and {row["id"] for row in listed["items"]} == SEED_IDS
         )
+
+        # A connection reset during the `GET /events` handshake must leave no
+        # SQLite connection behind.
+        open_before = db_descriptors(http.pid, db)
+        reset_during_handshake(port)
+        time.sleep(0.5)
+        open_after = db_descriptors(http.pid, db)
+        assert open_after == open_before, (open_before, open_after)
+        request(port, "GET", "/ping", 200, token=None)
+
         created, raw = request(
             port, "POST", "/tasks", 201, body=create_body, key=create_key
         )
@@ -364,6 +443,18 @@ def run_suite(db, env):
                 kind="deleted",
             )
 
+        # An empty `Last-Event-ID` must not shadow an explicit `?since=`.
+        with subscribe(port, last_id="", path="/events?since=0") as blank:
+            changed(
+                blank,
+                time.monotonic() + TIMEOUT,
+                seq=1,
+                task_id=task_id,
+                revision=1,
+                actor="human-alice",
+                kind="created",
+            )
+
         assert_no_plaintext(db, secret.encode())
         http.kill()
         assert http.wait(timeout=TIMEOUT) == -signal.SIGKILL
@@ -394,13 +485,16 @@ def run_suite(db, env):
 
 
 def main():
+    assert shutil.which("lsof"), "lsof is required to check SSE descriptor leaks"
     subprocess.run(
-        ["moon", "build", "--deny-warn", "--target", "native", "cmd/main"],
+        ["moon", "build", "--deny-warn", "--target", "native"],
         cwd=ROOT / "server",
         check=True,
     )
     with tempfile.TemporaryDirectory(prefix="taskdesk-e2e-") as directory:
         tmp = Path(directory)
+        reject_invalid_subject(tmp, os.environ.copy())
+        print("PASS --subject outside 1..64 exits 2 before the database is created")
         latency = run_suite(tmp / "normal.db", os.environ.copy())
         print(
             f"PASS REST writes, MCP STDIO/SSE ({latency:.3f}s), SSE resume, SIGKILL replay and SQLite checks"

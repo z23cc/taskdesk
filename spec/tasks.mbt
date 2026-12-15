@@ -130,14 +130,15 @@ pub fn task_priority_schema() -> @wb.Schema[Int32] {
 }
 
 ///|
-/// `secret=true` on the carrying field marks the value `writeOnly`; the schema
-/// below only bounds it. The server never stores or echoes it.
+/// Marked secret on the schema itself as well as at each `secret=true` carrying
+/// field, so the value stays `writeOnly` even if it is ever reused somewhere that
+/// forgets the field-level flag. The server never stores or echoes it.
 pub fn audit_note_schema() -> @wb.Schema[String] {
   @wb.string(
     min_len=1,
     max_len=500,
     desc="Write-only audit note recorded out of band; never stored on the task and never echoed back",
-  )
+  ).secret()
 }
 
 ///|

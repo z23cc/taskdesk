@@ -237,6 +237,24 @@ async test "ping is public and a reader can replay SSE changes over real TCP" {
       @async.with_timeout_opt(1_000, () => empty_stream.read_until("\n\n"))
       is None,
     )
+
+    // An empty `Last-Event-ID` must not shadow an explicit `?since=`: a browser
+    // `EventSource` polyfill that always sends the header blank would otherwise
+    // lose every event the query parameter asked to replay.
+    let (resumed, resumed_stream) = @ahttp.get_stream(
+      base + "/events?since=0",
+      headers={ "Authorization": "Bearer reader", "Last-Event-ID": "" },
+    )
+    defer resumed_stream.close()
+    assert_eq(resumed.code, 200)
+    let resumed_frame = @async.with_timeout_opt(3_000, () => {
+      resumed_stream.read_until("\n\n")
+    })
+    guard resumed_frame is Some(Some(resumed_text)) else {
+      fail("an empty Last-Event-ID suppressed the ?since= replay")
+    }
+    assert_true(resumed_text.contains("id: 1"))
+    assert_true(resumed_text.contains("event: changed"))
     server.close()
     serving.wait()
   })
@@ -487,4 +505,185 @@ async test "HTTP, MCP HTTP and MCP STDIO replay the same SQLite receipt" {
     task.updated_by == "human-alice",
   )
   assert_eq(changes.max_seq(), 1L)
+}
+
+///|
+/// Test-only broken op: it performs a real task write and then returns a task
+/// whose `id` its own output schema rejects. A handler that violates its output
+/// contract is the only way into that branch of `complete`, and nothing in the
+/// production app can reach it.
+fn violating_create_spec() -> @wb.OpSpec[
+  @api.TaskCreateInput,
+  @api.TaskItem,
+  @api.TaskError,
+] {
+  @wb.OpSpec::new(
+    name="tasks_create_broken",
+    toolset="tasks",
+    summary="Writes a task and then returns an id its output schema rejects",
+    effect=Mutating,
+    idempotent=false,
+    replay=Required,
+    input=@api.task_create_input_schema(),
+    output=@api.task_item_schema(),
+  )
+}
+
+///|
+async test "an output contract violation rolls back its write and wakes nobody" {
+  let store = open_store("output-violation")
+  let app : @wb.App[@db.TaskSqliteStore] = @wb.App::new()
+  app.add(
+    @wb.bind(violating_create_spec(), scoped_cap(["tasks:write"]), (cap, input) => {
+      let (inner, principal) = cap
+      let task = inner.create_task(principal, input)
+      { ..task, id: "x", }
+    }),
+  )
+  let deps = write_deps(store)
+  let principal = @wb.Principal::from_bearer(human_identity())
+  let reader = store.open_changes()
+  defer reader.close()
+  let filter : @api.TaskListInput = { status: None, q: None, }
+  let before = store.list_tasks(filter).items.length()
+  let version_before = store.hub().version()
+  let broken = app.call(
+    violating_create_spec(),
+    store,
+    {
+      title: "Written then rolled back",
+      status: Open,
+      priority: 3,
+      needs_review: false,
+      audit_note: None,
+    },
+    principal~,
+    deps~,
+    req=@wb.RequestMeta::new(replay_key="violation-1"),
+  )
+  assert_true(broken is Err(f) && f.code == "internal.output_contract")
+
+  // The handler's rows must be gone: a committed task that its own output schema
+  // rejects would make every later `tasks_list` unreadable.
+  assert_eq(store.list_tasks(filter).items.length(), before)
+  assert_eq(reader.max_seq(), 0L)
+  // Nothing committed, so no subscriber may be woken.
+  assert_eq(store.hub().version(), version_before)
+
+  // The receipt survived alone, so the key stays claimed and replays as the same
+  // violation instead of silently writing a second time.
+  let replayed = app.call(
+    violating_create_spec(),
+    store,
+    {
+      title: "Written then rolled back",
+      status: Open,
+      priority: 3,
+      needs_review: false,
+      audit_note: None,
+    },
+    principal~,
+    deps~,
+    req=@wb.RequestMeta::new(replay_key="violation-1"),
+  )
+  assert_true(replayed is Err(f) && f.code == "internal.output_contract")
+  assert_eq(store.list_tasks(filter).items.length(), before)
+  assert_eq(reader.max_seq(), 0L)
+
+  // Proof the receipt is the *stored* one rather than a re-run of the handler:
+  // a different payload under the same key is rejected on the stored digest.
+  let reused = app.call(
+    violating_create_spec(),
+    store,
+    {
+      title: "Different payload, same key",
+      status: Open,
+      priority: 3,
+      needs_review: false,
+      audit_note: None,
+    },
+    principal~,
+    deps~,
+    req=@wb.RequestMeta::new(replay_key="violation-1"),
+  )
+  assert_true(reused is Err(f) && f.code == "idempotency.digest_mismatch")
+
+  // A healthy write through the same store still commits afterwards.
+  let healthy = taskdesk_app().call(
+    @api.tasks_create_spec(),
+    store,
+    {
+      title: "Healthy after a violation",
+      status: Open,
+      priority: 3,
+      needs_review: false,
+      audit_note: None,
+    },
+    principal~,
+    deps~,
+    req=@wb.RequestMeta::new(replay_key="violation-recovered"),
+  )
+  assert_true(healthy is Ok(task) && task.revision == 1)
+  assert_eq(reader.max_seq(), 1L)
+}
+
+///|
+test "a subject the contract cannot carry is refused instead of truncated" {
+  assert_eq(normalize_subject("  agent-bot  "), Some("agent-bot"))
+  assert_eq(normalize_subject("   "), None)
+  assert_eq(normalize_subject(""), None)
+  let longest = "y".repeat(MAX_SUBJECT_LEN)
+  assert_eq(normalize_subject(longest), Some(longest))
+  assert_eq(normalize_subject(longest + "y"), None)
+  // Characters, not UTF-16 units: 64 astral-plane characters are representable,
+  // which is what the schema's `max_len` and SQLite's `length()` both measure.
+  let astral = "🛠".repeat(MAX_SUBJECT_LEN)
+  assert_eq(normalize_subject(astral), Some(astral))
+  assert_eq(normalize_subject(astral + "🛠"), None)
+  // `updated_by` and `change_log.actor` both stop at this length, so the identity
+  // itself has to refuse rather than hand a rejected row to the store.
+  assert_true(stdio_identity(subject=longest + "y") is None)
+  assert_true(stdio_identity(subject="  ") is None)
+  guard stdio_identity(subject=" agent-stdio ") is Some(identity) else {
+    fail("a valid subject was refused")
+  }
+  assert_eq(identity.subject, "agent-stdio")
+}
+
+///|
+async test "the database refuses a row whose subject the output schema would reject" {
+  let store = open_store("subject-ddl")
+  let hostile = @wb.Identity::new(
+    subject="z".repeat(MAX_SUBJECT_LEN + 1),
+    tenant=TENANT,
+    scopes=["tasks:read", "tasks:write"],
+  )
+  let principal = @wb.Principal::from_bearer(hostile)
+  let reader = store.open_changes()
+  defer reader.close()
+  // The CHECK constraint is the last line of defence behind `normalize_subject`:
+  // even a caller that builds an identity by hand cannot write an unreadable row.
+  let written = taskdesk_app().call(
+    @api.tasks_create_spec(),
+    store,
+    {
+      title: "Subject too long for the contract",
+      status: Open,
+      priority: 3,
+      needs_review: false,
+      audit_note: None,
+    },
+    principal~,
+    deps=write_deps(store),
+    req=@wb.RequestMeta::new(replay_key="hostile-subject"),
+  )
+  assert_true(written is Err(_))
+  assert_eq(reader.max_seq(), 0L)
+  let filter : @api.TaskListInput = { status: None, q: None, }
+  assert_eq(
+    store.list_tasks(filter).items
+    .filter(item => item.updated_by.length() > MAX_SUBJECT_LEN)
+    .length(),
+    0,
+  )
 }

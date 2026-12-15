@@ -1,4 +1,5 @@
 import {
+  "moonbitlang/core/int64",
   "z23cc/taskdesk_api_spec" @api,
   "z23cc/taskdesk_server/hub",
   "z23cc/taskdesk_server/sqlite_store" @db,

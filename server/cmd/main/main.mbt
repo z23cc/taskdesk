@@ -116,6 +116,21 @@ async fn main {
     i += 1
   }
   guard !db_path.is_empty() && db_path != ":memory:" else { fail(USAGE) }
+  // Checked before the store is opened, so a mistyped subject cannot leave a
+  // database file behind, and checked in both modes so `--subject` is never
+  // silently ignored. A subject longer than the contract can carry would be
+  // written into `TaskItem::updated_by` and rejected by its own output schema,
+  // so this has to stop the launch rather than be truncated.
+  guard @srv.stdio_identity(subject~) is Some(stdio_identity) else {
+    @stdio.stderr.write(
+      @utf8.encode(
+        "error: --subject must be 1 to \{@srv.MAX_SUBJECT_LEN} characters after trimming whitespace\n" +
+        USAGE +
+        "\n",
+      ),
+    )
+    @env.exit(2)
+  }
   let hub = @hub.EventHub::new()
   let store = @db.TaskSqliteStore::open(db_path, now_ms=@async.now, hub~)
   let app = @srv.taskdesk_app()
@@ -129,7 +144,7 @@ async fn main {
   let observer = RuntimeStatsObserver::new()
   if stdio_mode {
     @rt.serve_stdio(
-      @wb.StdioSession::new(mcp, identity=@srv.stdio_identity(subject~)),
+      @wb.StdioSession::new(mcp, identity=stdio_identity),
       store,
       config=@rt.StdioServerConfig::new(
         observer=observer as &@rt.RuntimeObserver,

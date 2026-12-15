@@ -9,6 +9,8 @@ import {
 }
 
 // Values
+pub const MAX_SUBJECT_LEN : Int32 = 64
+
 pub const SERVICE_NAME : String = "taskdesk"
 
 pub const SERVICE_VERSION : String = "0.1.0"
@@ -35,13 +37,15 @@ pub fn discovery_config() -> @http.DiscoveryConfig
 
 pub fn human_identity() -> @core.Identity
 
+pub fn normalize_subject(String) -> String?
+
 pub fn reader_identity() -> @core.Identity
 
 pub fn register_events_route(@http.Router[@sqlite_store.TaskSqliteStore]) -> Unit
 
 pub fn server_info() -> @mcp.ServerInfo
 
-pub fn stdio_identity(subject? : String) -> @core.Identity
+pub fn stdio_identity(subject? : String) -> @core.Identity?
 
 pub fn taskdesk_app() -> @core.App[@sqlite_store.TaskSqliteStore]
 

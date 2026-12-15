@@ -19,8 +19,10 @@ taskdesk/
 ## Run it
 
 ```sh
-moon build --deny-warn --target native cmd/main     # from server/
-_build/native/debug/build/z23cc/taskdesk_server/cmd/main/main.exe \
+cd server && moon build --deny-warn --target native && cd ..
+# `_build/` belongs to the workspace, not to `server/`: the binary lands under the
+# repository root even though the build ran one directory down.
+./_build/native/debug/build/z23cc/taskdesk_server/cmd/main/main.exe \
   --http --db ./taskdesk.db --addr 127.0.0.1:8787
 ```
 
@@ -37,6 +39,9 @@ All identities share the tenant `local`. The bearer token *is* the subject name.
 | `Bearer agent-bot` | `agent-bot` | `tasks:read`, `tasks:write` |
 | `Bearer reader` | `reader` | `tasks:read` |
 | `--stdio [--subject <name>]` | `agent-stdio` | `tasks:read`, `tasks:write` |
+
+`--subject` must be 1 to 64 characters after trimming; anything else exits 2 before the database is
+touched, because a longer subject cannot fit `TaskItem::updated_by`.
 
 Replay receipts are scoped per `(tenant, subject, op_name, idempotency key)`, so reusing another
 subject's key starts a fresh write rather than replaying theirs.
@@ -87,14 +92,18 @@ response body or receipt payload.
 
 Server-Sent Events over the committed `change_log`, with a 15 s `:` keep-alive.
 
-- Resume with the `Last-Event-ID` header (preferred) or a `?since=<seq>` query parameter.
-- With neither — or with an empty one — the stream starts at the current watermark and only reports
+- Resume with the `Last-Event-ID` header (preferred) or a `?since=<seq>` query parameter. An empty
+  header is not a cursor: it falls through to `?since=` rather than shadowing it.
+- With neither — or with both empty — the stream starts at the current watermark and only reports
   what happens next. A client that has never connected has no gap to close.
 - `event: changed`, `id: <seq>`, `data: {"seq","kind","task_id","revision","actor","created_at"}`
   where `kind` is `created` \| `updated` \| `deleted`.
 - `event: resync`, `data: {"seq","reason"}` when the cursor is unusable (`cursor_invalid`,
   `cursor_ahead_of_log`) or more than 500 entries behind (`too_far_behind`). Reload with
   `GET /tasks` and resume from the event's `id`.
+- `event: unavailable`, `data: {"code","message","hint"}` and no `id`, if the store cannot be opened
+  after the 200 is already on the wire. Reconnect; the cursor you last received stays valid. The
+  name avoids `error`, which `EventSource` reserves for transport failures.
 
 Writes made by this process wake subscribers immediately. Writes made by an independent `--stdio`
 process land in the same SQLite file and are picked up by a 250 ms watermark probe, so every

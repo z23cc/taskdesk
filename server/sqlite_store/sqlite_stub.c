@@ -104,11 +104,14 @@ int64_t td_sqlite_column_int64(sqlite3_stmt *stmt, int32_t col) {
 }
 
 // Copies exact column byte length for both TEXT and BLOB columns.
+// Order matters: SQLite documents that sqlite3_column_blob must be called before
+// sqlite3_column_bytes, because a type conversion performed by the blob accessor
+// can change the byte length the size accessor reports.
 moonbit_bytes_t td_sqlite_column_bytes_copy(sqlite3_stmt *stmt, int32_t col) {
-  int32_t len = sqlite3_column_bytes(stmt, col);
-  if (len <= 0) return moonbit_make_bytes(0, 0);
   const void *src = sqlite3_column_blob(stmt, col);
   if (!src) return moonbit_make_bytes(0, 0);
+  int32_t len = sqlite3_column_bytes(stmt, col);
+  if (len <= 0) return moonbit_make_bytes(0, 0);
   moonbit_bytes_t out = moonbit_make_bytes(len, 0);
   memcpy(out, src, (size_t)len);
   return out;

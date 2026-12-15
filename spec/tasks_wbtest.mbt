@@ -265,6 +265,12 @@ test "audit notes are write-only and absent from output schemas" {
   let update = task_update_input_schema()
   assert_true(create.contains_secret())
   assert_true(update.contains_secret())
+  // Secret on the scalar itself too, so reusing it at a field that forgets
+  // `secret=true` still produces a `writeOnly` property.
+  assert_true(audit_note_schema().contains_secret())
+  assert_true(
+    audit_note_schema().json_schema() is { "writeOnly": Json::True, .. },
+  )
   for schema in [create.json_schema(), update.json_schema()] {
     assert_true(
       schema
