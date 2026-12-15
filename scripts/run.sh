@@ -131,8 +131,14 @@ fi
 
 echo "== TaskDesk on ${BASE_URL} (database ${DB_PATH}) =="
 echo "   STDIO MCP: ${SERVER_BIN} --stdio --db ${DB_PATH} --subject agent-stdio"
-exec "${RUN_BIN}" \
+
+# Deliberately not `exec`: that would replace this shell and discard the EXIT
+# trap, leaving the server we just started behind for launchd to adopt every
+# time the app quits. Run the app as a child and forward its status instead.
+status=0
+"${RUN_BIN}" \
   --url "${BASE_URL}" \
   --db "${DB_PATH}" \
   --server-bin "${SERVER_BIN}" \
-  ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+  ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} || status=$?
+exit "${status}"
