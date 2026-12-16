@@ -30,7 +30,7 @@ fn main {
     _ => 0
   }
   if count != EXPECTED_OPS {
-    println(
+    eprintln(
       "contract_ir: expected \{EXPECTED_OPS} operations, rendered \{count}",
     )
     @env.exit(1)

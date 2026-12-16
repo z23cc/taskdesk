@@ -35,6 +35,15 @@ jobs:
         with:
           path: taskdesk
 
+      # webbit 0.6.0 is not on Mooncakes yet; `moon.work` and `desktop/moon.work`
+      # resolve it as the sibling checkout `../webbit`.
+      - name: Checkout sibling webbit (0.6.0 @ 0d9f1e2)
+        uses: actions/checkout@v4
+        with:
+          repository: z23cc/webbit
+          ref: 0d9f1e219980416f1e382db284088b702d6d8f67
+          path: webbit
+
       - name: Checkout sibling nativebit (main)
         if: runner.os == 'macOS'
         uses: actions/checkout@v4
@@ -61,6 +70,11 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "24"
+
+      - name: Setup Bun 1.4.5
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.5"
 
       - name: Install MoonBit toolchain
         shell: bash
@@ -89,6 +103,11 @@ jobs:
             moon check --deny-warn --target "$target" .
             moon test --target "$target" .
           done
+          moon check --deny-warn --target native ./cmd/contract_ir
+
+      - name: Verify the generated TypeScript contract has not drifted (Bun)
+        working-directory: taskdesk
+        run: WEBBIT_ROOT="$GITHUB_WORKSPACE/webbit" bash scripts/gen_contract_ts.sh --check
 
       - name: Check, test and build the native server
         working-directory: taskdesk/server

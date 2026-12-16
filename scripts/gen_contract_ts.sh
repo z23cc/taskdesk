@@ -16,9 +16,14 @@ CONTRACT_DIR="${TASKDESK_ROOT}/spec/contract_ts"
 CONTRACT_TS="${CONTRACT_DIR}/taskdesk.contract.ts"
 
 CHECK_ONLY=0
-if [[ "${1:-}" == "--check" ]]; then
-  CHECK_ONLY=1
-fi
+case "$#:${1:-}" in
+  0:) ;;
+  1:--check) CHECK_ONLY=1 ;;
+  *)
+    echo "usage: bash scripts/gen_contract_ts.sh [--check]" >&2
+    exit 2
+    ;;
+esac
 
 if [[ ! -f "${TSGEN}" ]]; then
   echo "gen_contract_ts: webbit-tsgen not found at ${TSGEN} (set WEBBIT_ROOT)" >&2
