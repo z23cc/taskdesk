@@ -18,6 +18,11 @@
 // to the host's *_FIRST_FRAME line reaching this process. A launch at or over
 // 250 ms fails the gate; the init p50 over the pooled samples must be < 1 ms.
 //
+// Precondition: run it on a binary that has already been executed once since
+// build_release.sh signed it. The first exec of a newly signed binary pays a
+// one-time code-signing policy check before `main` (about 300 ms on an M5 Max),
+// which is an install-time cost, not the app's cold start.
+//
 // Every child (server and host) is owned by `Child` from the moment it is
 // spawned: stdout is read to `close` before parsing, spawn errors become
 // rejections without spawnargs or the bearer token, every wait has a parent
