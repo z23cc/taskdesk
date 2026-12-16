@@ -15,6 +15,10 @@ const BANNER_KEY_LO : Int32 = 0x6E6E6162
 const BANNER_KEY_HI : Int32 = 0x72746474
 
 ///|
+/// The row template of the task list `TaskDeskSlice.tsx` mounts.
+pub const LIST_TEMPLATE : String = "task_row"
+
+///|
 pub struct SliceController {
   priv host : @runtime_abi.RuntimeHost
   priv forms : TaskForms
@@ -107,44 +111,15 @@ pub fn SliceController::edit_form(self : SliceController) -> Int32 {
 }
 
 ///|
-/// The list the bundle mounted, when a platform can see `nb_rt_mount_vlist`
-/// return (the Web host's own export).
-pub fn SliceController::attach_list(
-  self : SliceController,
-  list_h : Int32,
-) -> Unit {
-  if list_h > 0 && self.list_h == 0 {
-    self.list_h = list_h
+/// Finds the list the bundle mounted from `task_row`, creates the banner
+/// under the root node and asks for the first list. Run once the host is
+/// mounted.
+pub fn SliceController::on_mounted(self : SliceController) -> Unit {
+  if self.list_h <= 0 &&
+    self.host.vlist_handle_by_template(LIST_TEMPLATE) is Some(h) {
+    self.list_h = h
     self.rows_owed = true
   }
-}
-
-///|
-/// Finds the list the bundle mounted when no platform hook sees it (the
-/// desktop's `QuickJsBundle` binds `nb_rt_*` straight to the host). Run right
-/// after mount, while the list's selection is still the empty key: setting
-/// it to `""` again is then a no-op on the list and `ERR_STALE_HANDLE` on any
-/// other handle.
-pub fn SliceController::locate_list(self : SliceController) -> Int32 {
-  guard self.list_h == 0 else { return self.list_h }
-  let limit = self.host.live_handles() + 64
-  // Handles are `(generation << 20) | (slot + 1)`; a fresh host is on the
-  // first generations.
-  for gen in 1..<=4 {
-    for slot in 0..<limit {
-      let h = (gen << 20) | (slot + 1)
-      if self.host.nb_rt_vlist_set_selected(h, "") == @runtime_abi.OK {
-        self.attach_list(h)
-        return h
-      }
-    }
-  }
-  0
-}
-
-///|
-/// Creates the banner under the root node and asks for the first list.
-pub fn SliceController::on_mounted(self : SliceController) -> Unit {
   if self.banner_h <= 0 {
     self.banner = self.banner_text()
     self.banner_h = self.host.nb_rt_create_text(
@@ -160,12 +135,18 @@ pub fn SliceController::on_mounted(self : SliceController) -> Unit {
 }
 
 ///|
-/// Script picked a row. A task row retargets the edit form; a synthetic
-/// stress row (`syn-<n>`) has no task behind it. While the form's write is
-/// in flight or frozen the form cannot leave its task, so the selection is
-/// refused and the list is put back on that task (script refuses it too, for
-/// the pane it renders). Picking the task already shown reloads it when the
-/// list holds a newer read and the draft is untouched.
+/// Script picked a row. A task row retargets the edit form. A row with no
+/// task behind it (a `syn-<n>` stress row, or a row the list no longer holds)
+/// clears the form instead, so the pane never shows one row while its Save
+/// writes another task; a cleared form refuses to submit.
+///
+/// The refusals mirror script's, which decides the pane title from the same
+/// form status: while a write is in flight or frozen the form cannot leave
+/// its task; in stress mode a draft with edits or a conflict is kept rather
+/// than cleared. A refused selection puts the list back on the last row
+/// accepted.
+/// Picking the task already shown reloads it when the list holds a newer
+/// read and the draft is untouched.
 pub fn SliceController::on_selected(
   self : SliceController,
   key : String,
@@ -181,15 +162,17 @@ pub fn SliceController::on_selected(
   } else {
     match self.feed.find(key) {
       Some(row) => self.forms.retarget(form, row)
-      None => !self.forms.pinned(form)
+      // Outside stress mode script took the row for a task, and picking
+      // another task discards a draft.
+      None => self.forms.clear(form, keep_draft=self.stress)
     }
   }
   if accepted {
     self.selected = key
     return
   }
+  // Back to the last accepted row, which is what script still shows.
   self.retarget_refusals = self.retarget_refusals + 1
-  self.selected = self.forms.task_of(form)
   if self.list_h > 0 {
     self.host.nb_rt_vlist_set_selected(self.list_h, self.selected) |> ignore
   }

@@ -118,6 +118,36 @@ pub fn TaskForms::retarget(
 }
 
 ///|
+/// Points slot `form` at no task: a fresh bridge form with an empty seed, as
+/// script opened it, which refuses to submit. Refused (`false`) while a write
+/// of the slot is in flight or frozen and, with `keep_draft`, while the draft
+/// holds edits, a secret or a conflict.
+pub fn TaskForms::clear(
+  self : TaskForms,
+  form : Int32,
+  keep_draft~ : Bool,
+) -> Bool {
+  guard self.slots.get(form) is Some(slot) else { return false }
+  if self.pinned(form) {
+    return false
+  }
+  let touched = self.bridge.form_status(slot.bridge_h) is Some(st) &&
+    (st.dirty || st.secret_has_value || st.has_conflict)
+  if touched && keep_draft {
+    return false
+  }
+  if slot.task_id == "" && !touched {
+    return true
+  }
+  let next = self.bridge.open_form(slot.op_name, "", "{}")
+  guard next > 0 else { return false }
+  self.bridge.close_form(slot.bridge_h) |> ignore
+  slot.bridge_h = next
+  slot.task_id = ""
+  true
+}
+
+///|
 /// Whether slot `form` has a write on the wire or frozen. Such a slot stays on
 /// its task until the write settles, so the selection must stay there too.
 pub fn TaskForms::pinned(self : TaskForms, form : Int32) -> Bool {
@@ -287,7 +317,13 @@ pub impl @runtime_abi.FormPort for TaskForms with fn write_secret(
 
 ///|
 pub impl @runtime_abi.FormPort for TaskForms with fn submit_form(self, form) {
-  self.bridge.submit_form(self.bridge_h(form), (self.clock)())
+  guard self.slots.get(form) is Some(slot) else {
+    return @runtime_abi.ERR_STALE_HANDLE
+  }
+  // A slot on no task has nothing to write to: before the first selection,
+  // and after a row without a task cleared it.
+  guard slot.task_id != "" else { return @runtime_abi.ERR_WRITE_GATE_CLOSED }
+  self.bridge.submit_form(slot.bridge_h, (self.clock)())
 }
 
 ///|

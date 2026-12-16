@@ -207,6 +207,22 @@ async function scenarios(call, url, env, tmp, h) {
   seen.B3_READY = { rows: ready.rows.length, list_h: ready.list_h, nonce };
   console.log(`[web] B3_READY ${JSON.stringify(seen.B3_READY)}`);
 
+  const idle = `__taskdesk.wasm.td_busy() === 0 && __taskdesk.state().link === "live" &&
+    !document.activeElement?.matches("input, textarea, [contenteditable]")`;
+  await wait("the idle page", idle);
+  // Let any already scheduled frame drain before observing the idle window.
+  await sleep(50);
+  seen.B3_C0_IDLE = await ev(`(async () => {
+    const idleBefore = ${idle};
+    const before = __taskdesk.rafCount;
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    return { idle_before: idleBefore, idle_after: ${idle}, raf_delta: __taskdesk.rafCount - before };
+  })()`);
+  console.log(`[web] B3_C0_IDLE ${JSON.stringify(seen.B3_C0_IDLE)}`);
+  if (!seen.B3_C0_IDLE.idle_before || !seen.B3_C0_IDLE.idle_after || seen.B3_C0_IDLE.raf_delta !== 0) {
+    throw new Error(`web C0 idle: ${JSON.stringify(seen.B3_C0_IDLE)}`);
+  }
+
   // (1) 100,000 rows, 240 wheel frames with no app JS, one row click.
   await press("100k stress");
   await wait("100,000 synthetic rows", `__b3.options()[0]?.getAttribute("aria-setsize") === "100000"`);
@@ -247,6 +263,67 @@ async function scenarios(call, url, env, tmp, h) {
   if (seen.B3_S1.selected_key !== seen.B3_S1.click_key) throw new Error("web S1: the list selected another row");
   await press("Live tasks");
   await wait("the live rows", `(() => { const s = __taskdesk.state(); return !s.stress && __b3.options().length === s.rows.length && __b3.options()[0]?.getAttribute("aria-setsize") === String(s.rows.length); })()`);
+
+  async function clickStressRow() {
+    await press("100k stress");
+    await wait("the synthetic rows", `__b3.options()[0]?.getAttribute("aria-setsize") === "100000"`);
+    const target = await ev(`(() => {
+      const box = __b3.rect(__b3.list());
+      const row = __b3.options().find((el) => {
+        const r = __b3.rect(el);
+        return r.y >= box.y + 44 && r.y + r.h <= box.y + box.h - 44;
+      });
+      return { key: "syn-" + (Number(row.getAttribute("aria-posinset")) - 1), at: __b3.centre(row) };
+    })()`);
+    const logged = await ev("__taskdesk.dispatches().length");
+    await mouse(target.at.x, target.at.y);
+    const dispatch = (await ev("__taskdesk.dispatches()"))[logged];
+    if (dispatch?.[0] !== "select_task" || dispatch[1] !== target.key) {
+      throw new Error(`web C0: click on ${target.key} dispatched ${JSON.stringify(dispatch)}`);
+    }
+    return target.key;
+  }
+  async function leaveStress() {
+    await press("Live tasks");
+    await wait("the restored live rows", `(() => {
+      const s = __taskdesk.state();
+      return !s.stress && __b3.options()[0]?.getAttribute("aria-setsize") === String(s.rows.length);
+    })()`);
+  }
+  const clean = await select("B3 IME target");
+  if ((await status()).dirty) throw new Error("web C0: expected a clean draft");
+  const cleanKey = await clickStressRow();
+  const pane = `${cleanKey} · no task to edit`;
+  await wait("the empty form on the synthetic row", `(() => {
+    const s = __taskdesk.state();
+    return s.selected === ${JSON.stringify(cleanKey)} && s.form.task === "" && Boolean(__b3.byLabel(${JSON.stringify(pane)}));
+  })()`);
+  await wait("no pending network work before Save Task", `__taskdesk.wasm.td_busy() === 0`);
+  const forwarded = (await env.proxy.state()).forwarded;
+  await press("Save Task");
+  await sleep(300);
+  const forwardedDelta = (await env.proxy.state()).forwarded - forwarded;
+  if (forwardedDelta !== 0 || (await status()).task !== "") {
+    throw new Error(`web C0: Save Task on ${cleanKey} forwarded ${forwardedDelta} requests or retargeted the form from ${clean}`);
+  }
+  await leaveStress();
+
+  const dirtyTask = await select("B3 Review target");
+  const draft = "C0 unsaved title";
+  await axSet(`__b3.fieldAfter("Title")`, draft);
+  await wait("the dirty title draft", `__taskdesk.formStatus().dirty && __taskdesk.wasm.td_field("/title") === ${JSON.stringify(draft)}`);
+  const refusedKey = await clickStressRow();
+  const refused = await state();
+  if (refused.selected !== dirtyTask || refused.form.task !== dirtyTask || !refused.form.dirty ||
+      refused.form.title !== draft || !await ev(`Boolean(__b3.byLabel(${JSON.stringify(dirtyTask)}))`)) {
+    throw new Error(`web C0: click on ${refusedKey} did not keep the selected task and draft`);
+  }
+  // Save on a form with no task is a no-op in script, not a refused dispatch.
+  const dispatchError = await ev(`__taskdesk.stat(8)`);
+  if (dispatchError !== 0) throw new Error(`web C0: a dispatch failed (${dispatchError})`);
+  seen.B3_C0_STRESS = { clean_key: cleanKey, pane, forwarded_delta: forwardedDelta, refused_key: refusedKey, draft_kept: true, dispatch_error: dispatchError };
+  console.log(`[web] B3_C0_STRESS ${JSON.stringify(seen.B3_C0_STRESS)}`);
+  await leaveStress();
 
   // (2) Chinese IME composition held across an external MCP write.
   const imeTask = await select("B3 IME target");

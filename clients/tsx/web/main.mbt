@@ -113,9 +113,6 @@ let pending_stress : Ref[Bool?] = Ref(None)
 let last_selected : Ref[String] = Ref("")
 
 ///|
-let list_template : String = "task_row"
-
-///|
 /// Gives the slice its origin (for absolute request URLs) and the page's
 /// idempotency key prefix. Returns `0`, or `-1` if called twice.
 #export_name("td_init")
@@ -460,13 +457,9 @@ pub fn nb_rt_mount_vlist(
   template_id : String,
   viewport_h : Double,
 ) -> Int32 {
-  let h = driver.nb_rt_mount_vlist(
+  driver.nb_rt_mount_vlist(
     scope, parent, key_lo, key_hi, template_id, viewport_h,
   )
-  if h > 0 && template_id == list_template {
-    ctl.attach_list(h)
-  }
-  h
 }
 
 ///|

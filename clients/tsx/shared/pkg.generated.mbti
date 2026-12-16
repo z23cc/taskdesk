@@ -19,6 +19,8 @@ pub const CONTRACT_VERSION : String = "TaskDesk@0.1.0"
 
 pub const EDIT_OP : String = "tasks_update"
 
+pub const LIST_TEMPLATE : String = "task_row"
+
 pub const STYLE_BANNER : Int32 = 27
 
 pub const STYLE_ROW : Int32 = 1
@@ -44,7 +46,6 @@ pub struct SliceController {
   // private fields
 }
 pub fn SliceController::active(Self) -> Bool
-pub fn SliceController::attach_list(Self, Int32) -> Unit
 pub fn SliceController::banner(Self) -> String
 pub fn SliceController::change_events(Self) -> Int32
 pub fn SliceController::edit_form(Self) -> Int32
@@ -52,7 +53,6 @@ pub fn SliceController::feed(Self) -> TaskListFeed
 pub fn SliceController::forms(Self) -> TaskForms
 pub fn SliceController::host(Self) -> @runtime_abi.RuntimeHost
 pub fn SliceController::list_handle(Self) -> Int32
-pub fn SliceController::locate_list(Self) -> Int32
 pub fn SliceController::new(@runtime_abi.RuntimeHost, TaskForms, TaskListFeed) -> Self
 pub fn SliceController::on_change_event(Self, String) -> Unit
 pub fn SliceController::on_link(Self, String) -> Unit
@@ -70,6 +70,7 @@ pub struct TaskForms {
   // private fields
 }
 pub fn TaskForms::bridge(Self) -> @runtime_bridge.RuntimeBridge
+pub fn TaskForms::clear(Self, Int32, keep_draft~ : Bool) -> Bool
 pub fn TaskForms::in_flight(Self, Int32) -> Bool
 pub fn TaskForms::new(@runtime_bridge.RuntimeBridge, clock~ : () -> UInt64) -> Self
 pub fn TaskForms::open_slots(Self, String) -> Array[Int32]

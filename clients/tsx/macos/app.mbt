@@ -160,8 +160,24 @@ fn App::tick(self : App) -> Bool {
 fn App::after_step(self : App) -> Unit {
   if !self.attached && self.host.state() is Mounted {
     self.attached = true
-    self.ctl.locate_list() |> ignore
     self.ctl.on_mounted()
+  }
+}
+
+///|
+/// One loop turn after the window's input was processed. Input is drained
+/// (and its field edits forwarded) by the first step, before the tick's form
+/// sync, which wipes secret buffers the backend does not hold yet. A second
+/// step presents what the tick changed, and only runs when it changed
+/// something or the host still owes a frame. Returns the steps taken.
+fn App::turn(self : App, step : () -> Unit, needs_frame : () -> Bool) -> Int32 {
+  step()
+  self.after_step()
+  if self.tick() || needs_frame() {
+    step()
+    2
+  } else {
+    1
   }
 }
 
@@ -229,12 +245,8 @@ fn run_gui(args : Args) -> Unit raise {
     if mac.exit_requested() {
       break
     }
-    // Input is drained (and its field edits forwarded) before the tick's
-    // form sync, which wipes secret buffers the backend does not hold yet.
-    mac.step(shaper) |> ignore
-    app.after_step()
-    app.tick() |> ignore
-    mac.step(shaper) |> ignore
+    app.turn(() => mac.step(shaper) |> ignore, () => mac.needs_frame())
+    |> ignore
   }
 }
 

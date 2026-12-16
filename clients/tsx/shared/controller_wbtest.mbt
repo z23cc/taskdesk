@@ -97,8 +97,8 @@ fn Rig::new(rows : Array[TaskRow]) -> Rig raise {
     forms,
     TaskListFeed::new(credentials=@transport.Credentials::none()),
   )
-  ctl.attach_list(bundle.list_h)
   ctl.on_mounted()
+  assert_eq(ctl.list_handle(), bundle.list_h)
   let rig = {
     ctl,
     port: forms,
@@ -279,4 +279,72 @@ test "a saved task is not reverted by switching away and back" {
   rig.ctl.on_selected(first.id)
   assert_eq(rig.port.read_field(rig.form, "/title"), "Saved title")
   assert_eq(rig.port.read_field(rig.form, "/expected_revision"), "2")
+}
+
+///|
+test "a stress row cannot take selection from a dirty task draft" {
+  let first = task_fixture()
+  let rig = Rig::new([first])
+  let host = rig.ctl.host()
+  let list = rig.ctl.list_handle()
+  let shaper = @engine.DeterministicMetricsShaper::new()
+  rig.ctl.on_selected(first.id)
+  rig.port.write_field(rig.form, "/title", "unsaved title")
+  rig.ctl.on_stress(true)
+  // Keep both keys on screen so the list's selection paint can be checked.
+  let rows = Json::array([
+    task_json(first),
+    { "id": "syn-3", "title": "Synthetic" },
+  ])
+  assert_eq(host.nb_rt_vlist_set_rows_json(list, rows.stringify()), 0)
+  assert_eq(host.nb_rt_vlist_set_selected(list, first.id), 0)
+  host.flush(shaper) |> ignore
+  let scene = host.driver().scene()
+  let row = scene.children_ids(scene.find_by_key(7UL))[0]
+  let selected_paint = scene.resolved_paint(row).unwrap().bg
+  assert_eq(selected_paint, @nb.Color::rgb(219, 234, 254))
+
+  assert_eq(host.nb_rt_vlist_set_selected(list, "syn-3"), 0)
+  host.flush(shaper) |> ignore
+  assert_false(
+    scene.resolved_paint(row) is Some(paint) && paint.bg == selected_paint,
+  )
+  rig.ctl.on_selected("syn-3")
+  host.flush(shaper) |> ignore
+  assert_eq(scene.resolved_paint(row).unwrap().bg, selected_paint)
+  assert_eq(rig.ctl.selected(), first.id)
+  assert_eq(rig.ctl.forms().task_of(rig.form), first.id)
+  assert_eq(rig.port.read_field(rig.form, "/title"), "unsaved title")
+  assert_true(rig.port.status(rig.form).dirty)
+}
+
+///|
+test "a clean task draft clears on a stress row and cannot submit" {
+  let first = task_fixture()
+  let rig = Rig::new([first])
+  rig.ctl.on_selected(first.id)
+  assert_eq(rig.ctl.forms().task_of(rig.form), first.id)
+  assert_false(rig.port.status(rig.form).dirty)
+  rig.ctl.on_stress(true)
+  rig.ctl.on_selected("syn-3")
+  assert_eq(rig.ctl.selected(), "syn-3")
+  assert_eq(rig.ctl.forms().task_of(rig.form), "")
+  assert_eq(rig.port.read_field(rig.form, "/title"), "")
+  assert_eq(rig.port.submit_form(rig.form), @runtime_abi.ERR_WRITE_GATE_CLOSED)
+  rig.tick()
+  assert_true(rig.bridge_wire.requests.is_empty())
+}
+
+///|
+test "an absent live row clears the task and discards its dirty draft" {
+  let first = task_fixture()
+  let rig = Rig::new([first])
+  rig.ctl.on_selected(first.id)
+  rig.port.write_field(rig.form, "/title", "unsaved title")
+  assert_true(rig.port.status(rig.form).dirty)
+  rig.ctl.on_selected("tsk_missing")
+  assert_eq(rig.ctl.selected(), "tsk_missing")
+  assert_eq(rig.ctl.forms().task_of(rig.form), "")
+  assert_eq(rig.port.read_field(rig.form, "/title"), "")
+  assert_false(rig.port.status(rig.form).dirty)
 }

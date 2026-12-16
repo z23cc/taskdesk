@@ -109,11 +109,11 @@ fn say(tag : String, body : Json) -> Unit {
 
 ///|
 fn Rig::step(self : Rig) -> Unit {
-  // The same order as the GUI loop: drain input, then tick, then present.
-  self.mac.step(self.shaper) |> ignore
-  self.app.after_step()
-  self.app.tick() |> ignore
-  self.mac.step(self.shaper) |> ignore
+  // The GUI loop's turn: drain input, then tick, then present.
+  self.app.turn(() => self.mac.step(self.shaper) |> ignore, () => {
+    self.mac.needs_frame()
+  })
+  |> ignore
 }
 
 ///|
@@ -471,6 +471,105 @@ fn Rig::scenario_rows(self : Rig) -> Unit raise {
   self.wait("the live rows to come back", 10_000UL, () => {
     let n = self.app.ctl.feed().rows().length()
     n > 0 && self.list_node().vl_total_rows == n
+  })
+}
+
+///|
+fn Rig::click_stress_row(self : Rig) -> String raise {
+  let list = self.list_node()
+  let offset : Float = 100.0
+  let index = ((offset.to_double() + self.scroll_y(list)) / 44.0)
+    .floor()
+    .to_int()
+  self.click_at(list.presented_rect.x + 40.0, list.presented_rect.y + offset)
+  self.step()
+  "syn-\{index}"
+}
+
+///|
+fn Rig::scenario_idle_and_stress(self : Rig) -> Unit raise {
+  self.wait("the idle host", 10_000UL, () => {
+    // The SSE stream keeps polling while live, even with no work to present.
+    !self.app.ctl.active() &&
+    !self.app.list_pool.active() &&
+    !self.app.bridge_pool.active() &&
+    !self.mac.needs_frame()
+  })
+  let calls = Ref(0)
+  let steps = self.app.turn(
+    () => {
+      calls.val += 1
+      self.mac.step(self.shaper) |> ignore
+    },
+    () => self.mac.needs_frame(),
+  )
+  guard steps == 1 && calls.val == 1 else {
+    fail("idle turn reported \{steps} steps and ran \{calls.val}")
+  }
+  say("B3_C0_IDLE", { "steps": Json::number(steps.to_double()) })
+
+  let clean = self.row("B3 IME target")
+  self.select(clean.id)
+  guard !self.status().dirty else { fail("expected a clean draft") }
+  self.press("100k stress")
+  self.wait("synthetic rows for a clean form", 10_000UL, () => {
+    self.list_node().vl_total_rows == 100_000
+  })
+  let key = self.click_stress_row()
+  let pane = "\{key} · no task to edit"
+  self.wait("the empty form on the synthetic row", 10_000UL, () => {
+    self.app.ctl.selected() == key &&
+    self.app.ctl.forms().task_of(self.edit_form()) == "" &&
+    self.find_text(pane) is Some(_)
+  })
+  self.press("Save Task")
+  guard self.app.ctl.forms().task_of(self.edit_form()) == "" &&
+    !self.status().in_flight &&
+    !self.app.bridge_pool.active() else {
+    fail("Save Task on \{key} started a write or retargeted the form")
+  }
+  self.press("Live tasks")
+  self.wait("live rows for the dirty-draft check", 10_000UL, () => {
+    self.list_node().vl_total_rows == self.app.ctl.feed().rows().length()
+  })
+
+  let dirty = self.row("B3 Review target")
+  self.select(dirty.id)
+  let draft = "C0 unsaved title"
+  self.set_value(self.field_after("Title"), draft)
+  guard self.status().dirty && self.field("/title") == draft else {
+    fail("expected the title edit to dirty the draft")
+  }
+  self.press("100k stress")
+  self.wait("synthetic rows for a dirty form", 10_000UL, () => {
+    self.list_node().vl_total_rows == 100_000
+  })
+  let logged = self.app.bundle.log.length()
+  let refused = self.click_stress_row()
+  guard self.app.bundle.log.last() is Some(event) &&
+    self.app.bundle.log.length() > logged &&
+    event.action == "select_task" &&
+    event.payload == refused &&
+    self.app.ctl.selected() == dirty.id &&
+    self.app.ctl.forms().task_of(self.edit_form()) == dirty.id &&
+    self.find_text(dirty.id) is Some(_) &&
+    self.status().dirty &&
+    self.field("/title") == draft else {
+    fail(
+      "dirty stress click \{refused} did not keep the selected task and draft",
+    )
+  }
+  say("B3_C0_STRESS", {
+    "clean_key": Json::string(key),
+    "pane": Json::string(pane),
+    "task": Json::string(clean.id),
+    "revision": Json::number(clean.revision.to_double()),
+    "refused_key": Json::string(refused),
+    "draft_kept": Json::boolean(true),
+  })
+  self.press("Live tasks")
+  self.wait("the live rows to come back", 10_000UL, () => {
+    self.list_node().vl_total_rows == self.app.ctl.feed().rows().length()
   })
 }
 
@@ -951,6 +1050,7 @@ fn run_verify(args : Args) -> Bool raise {
     "nonce": Json::string(rig.nonce),
   })
   rig.scenario_rows()
+  rig.scenario_idle_and_stress()
   let ime_task = rig.scenario_ime()
   rig.scenario_conflict(ime_task)
   rig.scenario_review()

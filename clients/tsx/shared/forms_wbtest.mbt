@@ -60,7 +60,9 @@ fn task_json(row : TaskRow) -> Json {
 }
 
 ///|
-fn form_fixture() -> (TaskForms, Int32, @signal.SceneDriver) raise {
+fn form_fixture(
+  choose_task~ : Bool = true,
+) -> (TaskForms, Int32, @signal.SceneDriver) raise {
   let bridge = @runtime_bridge.RuntimeBridge::new(
     identity=@headless.IntentScope::new(
       service_origin="taskdesk-test",
@@ -74,13 +76,11 @@ fn form_fixture() -> (TaskForms, Int32, @signal.SceneDriver) raise {
   assert_eq(register_taskdesk_ops(bridge), 0)
   let forms = TaskForms::new(bridge, clock=() => 0UL)
   let port : &@runtime_abi.FormPort = forms
-  let row = task_fixture()
-  guard @transport.parse_body(edit_seed(row)) is Parsed(seed) else {
-    fail("expected a JSON edit seed")
-  }
-  let form = port.open_form(EDIT_OP, "1", seed)
+  let form = port.open_form(EDIT_OP, "", Json::object({}))
   assert_true(form > 0)
-  assert_true(forms.retarget(form, row))
+  if choose_task {
+    assert_true(forms.retarget(form, task_fixture()))
+  }
   (forms, form, @signal.SceneDriver::new(@signal.Graph::new()))
 }
 
@@ -324,4 +324,15 @@ test "lost write freezes the original key and blocks retarget until replay settl
   assert_eq(port.read_field(form, "/priority"), "5")
   assert_eq(port.read_field(form, "/needs_review"), "true")
   assert_eq(port.read_field(form, "/expected_revision"), "7")
+}
+
+///|
+test "FormPort cannot submit the empty slot before any task selection" {
+  let (forms, empty, _) = form_fixture(choose_task=false)
+  let port : &@runtime_abi.FormPort = forms
+  assert_eq(forms.task_of(empty), "")
+  assert_eq(port.submit_form(empty), @runtime_abi.ERR_WRITE_GATE_CLOSED)
+  let wire = ScriptedTransport::new()
+  forms.pump(wire, budget=1)
+  assert_true(wire.requests.is_empty())
 }

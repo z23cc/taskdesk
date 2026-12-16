@@ -27,7 +27,12 @@ app.dispatch = (...args) => {
 const canvas = document.querySelector("#surface");
 const mirror = document.querySelector("#mirror");
 
-const session = await startTsxApp(canvas, mirror, "/taskdesk_tsx.wasm", { app, templatesJson });
+// Set once the pools and the stream below are wired: startTsxApp already
+// steps once while mounting.
+let feed = null;
+const session = await startTsxApp(canvas, mirror, "/taskdesk_tsx.wasm", {
+  app, templatesJson, beforeStep: () => feed?.() === true,
+});
 const wasm = session.exports;
 if (wasm.td_init(location.origin, "tsx-web-" + crypto.randomUUID()) !== 0) {
   throw new Error("td_init refused");
@@ -49,7 +54,12 @@ function httpGroup(prefix) {
         return headers ? headers + "\n" + authorization : authorization;
       },
       request_body: index => field("request_body")(index),
-      receive: (ticket, status, ms, body) => field("receive")(ticket, status, ms, body),
+      // The clock only advances ahead of a step, and a reply may land after
+      // an idle stretch.
+      receive: (ticket, status, ms, body) => {
+        wasm.td_now(performance.now());
+        return field("receive")(ticket, status, ms, body);
+      },
     },
     wake: session.wake,
   }, HTTP_CAPACITY);
@@ -58,8 +68,8 @@ function httpGroup(prefix) {
 const bridgeHttp = httpGroup("td_b_");
 const listHttp = httpGroup("td_l_");
 
-// Stream callbacks only queue: Wasm is entered from the pump below, never
-// from inside a step.
+// Stream callbacks only queue and wake the session: what they queued is fed
+// to Wasm ahead of the next step, never from inside one.
 const streamQueue = [];
 function queued(entry) {
   streamQueue.push(entry);
@@ -73,9 +83,12 @@ const stream = connectFetchSse("/events", {
   onAuthFailure: () => queued(["link", "revoked"]),
 });
 
+// Runs ahead of every step. Frames are only scheduled on demand (input, a
+// stream event, an HTTP reply, or a step with work left), so an idle page
+// schedules none. Returns whether the slice still has work.
 let disposed = false;
-function pump() {
-  if (disposed) return;
+feed = () => {
+  if (disposed) return false;
   wasm.td_now(performance.now());
   const delivered = streamQueue.length > 0;
   for (const [kind, a, b] of streamQueue.splice(0)) {
@@ -84,11 +97,10 @@ function pump() {
   }
   bridgeHttp.beforeStep();
   listHttp.beforeStep();
-  if (delivered || wasm.td_busy()) session.wake();
-  requestAnimationFrame(pump);
-}
+  return delivered || wasm.td_busy() !== 0;
+};
 wasm.td_sse_link("connecting");
-requestAnimationFrame(pump);
+session.wake();
 
 function dispose() {
   if (disposed) return;
@@ -106,6 +118,8 @@ globalThis.__taskdesk = Object.freeze({
   wasm,
   stat: kind => session.stat(kind),
   get appJsCalls() { return session.appJsCalls; },
+  // Frames the session scheduled: unchanged while the page is idle.
+  get rafCount() { return session.rafCount; },
   dispatches: () => dispatches.map((entry) => [...entry]),
   state: () => JSON.parse(wasm.td_state()),
   // The edit form's public status, read without syncing any widget.

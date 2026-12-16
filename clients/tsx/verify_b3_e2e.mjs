@@ -369,13 +369,20 @@ async function verifyMac(tmp) {
       if (tag === "B3_MCP_SEEN") {
         mcp[mcp.length - 1].seenMs = Date.now() - mcp[mcp.length - 1].started;
       }
+      if (tag === "B3_C0_STRESS") {
+        const revision = taskRow(env.db, body.task).revision;
+        assert(revision === body.revision, `mac C0: Save Task on ${body.clean_key} changed task revision ${body.revision} -> ${revision}`);
+      }
       if (tag === "B3_AWAIT_RESTART") {
         lost = lostWriteFacts(env.db, body.task);
         lost.proxy = await env.proxy.state();
         await restartBehindProxy(env, tmp, "mac");
       }
       seen[tag] = body;
-      if (tag === "B3_PASS") break;
+      if (tag === "B3_PASS") {
+        assert(body.bundle_errors === 0, `mac: ${body.bundle_errors} bundle calls failed`);
+        break;
+      }
     }
     const code = await new Promise((done) => (child.exitCode !== null ? done(child.exitCode) : child.once("exit", done)));
     assert(code === 0, `the macOS host exited with ${code}`);
@@ -403,6 +410,12 @@ function summarize(platform, seen, mcp, lost, after, env) {
     s1.click_action === "select_task" && s1.click_key === s1.expected_key && s1.click_js_entries === 1,
     `${platform} S1 click: ${JSON.stringify(s1)}`,
   );
+
+  const idle = seen.B3_C0_IDLE;
+  assert(platform === "mac" ? idle?.steps === 1 : idle?.raf_delta === 0, `${platform} C0 idle: ${JSON.stringify(idle)}`);
+  const stress = seen.B3_C0_STRESS;
+  assert(stress?.draft_kept && stress.pane === `${stress.clean_key} · no task to edit`,
+    `${platform} C0 stress: ${JSON.stringify(stress)}`);
 
   const s2 = seen.B3_S2;
   assert(s2.discard_ime === 0 && s2.marked_kept === true, `${platform} S2 IME: ${JSON.stringify(s2)}`);
