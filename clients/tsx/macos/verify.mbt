@@ -1065,7 +1065,10 @@ fn Rig::scenario_sandbox(self : Rig) -> Unit raise {
   }
   bundle.runtime().run_gc()
   let live_before_close = bundle.runtime().live_bytes()
-  host.close() |> ignore
+  let closed = host.close()
+  if closed != @runtime_abi.OK {
+    fail("closing the sandbox host returned \{closed}")
+  }
   let leaked = @quickjs.live_bytes_total() - baseline
   if leaked != 0L || !bundle.is_closed() {
     fail("\{S5_ROUNDS} rounds leaked \{leaked} B")

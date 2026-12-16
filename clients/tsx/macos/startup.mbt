@@ -68,6 +68,7 @@ fn run_startup_probe(args : Args, t0 : UInt64) -> Bool raise {
     rt.dispose() |> ignore
   }
   let first = samples[0]
+  let raw = samples.copy()
   samples.sort()
   say("B4_STARTUP", {
     "app_ready_ms": Json::number(app_ready_ms),
@@ -75,6 +76,7 @@ fn run_startup_probe(args : Args, t0 : UInt64) -> Bool raise {
     "list_ready_ms": Json::number(list_ready_ms),
     "init_iters": Json::number(init_iters.to_double()),
     "init_first_ms": Json::number(first),
+    "init_samples_ms": Json::array(raw.map(x => Json::number(x))),
     "init_p50_ms": Json::number(percentile(samples, 0.5)),
     "init_p95_ms": Json::number(percentile(samples, 0.95)),
     "init_max_ms": Json::number(samples[samples.length() - 1]),
@@ -88,8 +90,8 @@ fn run_startup_probe(args : Args, t0 : UInt64) -> Bool raise {
 /// frame, then a clean exit. Marks, in ms since `main` entry:
 /// context, window, shaper+show, metrics, app (bundle load + QuickJS init),
 /// host, first_step (QuickJS mount + first frame build), first_accepted (the
-/// window's Metal submit returned Accepted), first_tick (the first display
-/// link tick after that: the closest presented-frame signal the host exposes).
+/// window's Metal submit returned Accepted) and first_present, the gated
+/// figure: the first nonzero `present_timestamps().first_present_ns`.
 fn run_windowed_probe(args : Args, t0 : UInt64) -> Bool raise {
   let ctx = @mac.AppContext::new()
   defer ctx.destroy()
@@ -130,40 +132,42 @@ fn run_windowed_probe(args : Args, t0 : UInt64) -> Bool raise {
     }
   }
   let t_host = ms_since(t0)
-  let tick0 = win.display_tick_serial()
   mac.step(shaper) |> ignore
   app.after_step()
   let t_step = ms_since(t0)
   let deadline = now_ms() + 20_000UL
   let mut t_accepted = if mac.stat(0) >= 1 { ms_since(t0) } else { -1.0 }
-  while t_accepted < 0.0 {
+  let mut resubmits = 0
+  let mut first_present = 0UL
+  while first_present == 0UL {
     if now_ms() > deadline {
-      fail("no accepted frame within 20 s")
+      fail(
+        "no presented frame within 20 s (accepted=\{mac.stat(0)}, skipped=\{win.present_timestamps().skipped_count})",
+      )
     }
     let batch = ctx.poll_dispatch(wait_ms=1)
     ctx.ack_barrier(mac.process(batch))
     app.turn(() => mac.step(shaper) |> ignore, () => mac.needs_frame())
     |> ignore
-    if mac.stat(0) >= 1 {
+    if t_accepted < 0.0 && mac.stat(0) >= 1 {
       t_accepted = ms_since(t0)
     }
-  }
-  say("B4W_FIRST_FRAME", { "host_ms": Json::number(t_accepted) })
-  // Best effort, after the gated figure: the first display-link tick the
-  // window reports from here on (-1 when none arrives within 500 ms).
-  win.set_frame_demand(true)
-  defer win.set_frame_demand(false)
-  let mut t_tick = -1.0
-  let tick_deadline = now_ms() + 500UL
-  while t_tick < 0.0 && now_ms() < tick_deadline {
-    let batch = ctx.poll_dispatch(wait_ms=4)
-    ctx.ack_barrier(mac.process(batch))
-    app.turn(() => mac.step(shaper) |> ignore, () => mac.needs_frame())
-    |> ignore
-    if win.display_tick_serial() > tick0 {
-      t_tick = ms_since(t0)
+    let tl = win.present_timestamps()
+    first_present = tl.first_present_ns
+    // QuartzCore reports presentedTime == 0 for the first drawables of a new
+    // CAMetalLayer (`examples/workbench/p36_bench.mbt`): resubmit the frame
+    // until the first real scanout, at most 12 times.
+    if first_present == 0UL &&
+      t_accepted >= 0.0 &&
+      tl.skipped_count >= (resubmits + 1).to_uint64() &&
+      resubmits < 12 {
+      app.host.driver().scene().mark_dirty(@engine.dirty_paint)
+      mac.step(shaper) |> ignore
+      resubmits += 1
     }
   }
+  let t_present = (first_present - t0).to_double() / 1_000_000.0
+  say("B4W_FIRST_FRAME", { "host_ms": Json::number(t_present) })
   say("B4W_STARTUP", {
     "context_ms": Json::number(t_ctx),
     "window_ms": Json::number(t_win),
@@ -173,7 +177,8 @@ fn run_windowed_probe(args : Args, t0 : UInt64) -> Bool raise {
     "host_ms": Json::number(t_host),
     "first_step_ms": Json::number(t_step),
     "first_accepted_ms": Json::number(t_accepted),
-    "first_tick_ms": Json::number(t_tick),
+    "first_present_ms": Json::number(t_present),
+    "resubmits": Json::number(resubmits.to_double()),
     "accepted_frames": Json::number(mac.stat(0).to_double()),
   })
   true
