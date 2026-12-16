@@ -281,6 +281,15 @@ fn Rig::row_by_id(self : Rig, id : String) -> @shared.TaskRow? {
 /// Clicks the list row of `id` the way a user would, then waits for the edit
 /// form to be retargeted to it.
 fn Rig::select(self : Rig, id : String) -> Unit raise {
+  self.click_row(id)
+  self.wait("the form to edit \{id}", 10_000UL, () => {
+    self.app.ctl.forms().task_of(self.edit_form()) == id
+  })
+}
+
+///|
+/// Clicks the list row of `id` the way a user would.
+fn Rig::click_row(self : Rig, id : String) -> Unit raise {
   let list = self.list_node()
   // Back to the top first: the list may still sit where stress mode left it.
   for _ in 0..<8 {
@@ -295,9 +304,6 @@ fn Rig::select(self : Rig, id : String) -> Unit raise {
   let y = list.presented_rect.y +
     Float::from_double(index.to_double() * 44.0 + 22.0 - self.scroll_y(list))
   self.click_at(list.presented_rect.x + 40.0, y)
-  self.wait("the form to edit \{id}", 10_000UL, () => {
-    self.app.ctl.forms().task_of(self.edit_form()) == id
-  })
 }
 
 ///|
@@ -583,11 +589,15 @@ fn Rig::scenario_conflict(self : Rig, id : String) -> Unit raise {
     "secret_kept_through_conflict": Json::boolean(kept_secret),
     "secret_hidden": hidden,
   })
-  // A second conflict, resolved by reloading the server's task.
+  // A second conflict, resolved by reloading the server's task. The local
+  // edit comes first: an untouched form follows the MCP write instead.
   let remote = "MCP reload source \{self.nonce}"
-  self.external_write(id, remote) |> ignore
   self.set_value(self.field_after("Title"), "本地修改 local edit")
   self.wait("the local edit", 5_000UL, () => self.status().dirty)
+  self.external_write(id, remote) |> ignore
+  if self.field("/title") != "本地修改 local edit" {
+    fail("the MCP write overwrote the dirty draft")
+  }
   self.press("Save Task")
   self.wait("the second 409", 15_000UL, () => self.status().has_conflict)
   self.press("Reload Server")
@@ -682,6 +692,39 @@ fn Rig::scenario_replay(self : Rig) -> Unit raise {
   })
   let hidden = self.assert_secret_hidden(secret)
   let frozen = self.status()
+  // The frozen write pins the form to its task: picking another row is
+  // refused, and the pane keeps naming the task a replay would write.
+  guard self.app.ctl.feed().rows().iter().find_first(r => r.id != target.id)
+    is Some(other) else {
+    fail("no other task to click")
+  }
+  let logged = self.app.bundle.log.length()
+  self.click_row(other.id)
+  for _ in 0..<4 {
+    self.step()
+  }
+  let log = self.app.bundle.log
+  guard log.length() > logged &&
+    log[logged].action == "select_task" &&
+    log[logged].payload == other.id else {
+    fail("the click on \{other.id} did not reach script as select_task")
+  }
+  let form_task = self.app.ctl.forms().task_of(self.edit_form())
+  let selected = self.app.ctl.selected()
+  if form_task != target.id ||
+    selected != target.id ||
+    self.find_text(target.id) is None ||
+    self.find_text(other.id) is Some(_) {
+    fail(
+      "a frozen write let the selection move: form=\{form_task} selected=\{selected}",
+    )
+  }
+  say("B3_S4_PINNED", {
+    "task": Json::string(target.id),
+    "clicked": Json::string(other.id),
+    "selected": Json::string(selected),
+    "form_task": Json::string(form_task),
+  })
   say("B3_AWAIT_RESTART", {
     "task": Json::string(target.id),
     "revision_before": Json::number(target.revision.to_double()),

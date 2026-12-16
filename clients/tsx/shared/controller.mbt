@@ -161,21 +161,71 @@ pub fn SliceController::on_mounted(self : SliceController) -> Unit {
 
 ///|
 /// Script picked a row. A task row retargets the edit form; a synthetic
-/// stress row (`syn-<n>`) has no task behind it.
+/// stress row (`syn-<n>`) has no task behind it. While the form's write is
+/// in flight or frozen the form cannot leave its task, so the selection is
+/// refused and the list is put back on that task (script refuses it too, for
+/// the pane it renders). Picking the task already shown reloads it when the
+/// list holds a newer read and the draft is untouched.
 pub fn SliceController::on_selected(
   self : SliceController,
   key : String,
 ) -> Unit {
-  self.selected = key
-  guard self.feed.find(key) is Some(row) else { return }
   let form = self.edit_form()
-  guard form > 0 else { return }
-  if self.forms.task_of(form) == key {
+  if form > 0 && self.forms.task_of(form) == key {
+    self.selected = key
+    self.refresh_form() |> ignore
     return
   }
-  if !self.forms.retarget(form, row) {
-    self.retarget_refusals = self.retarget_refusals + 1
+  let accepted = if form <= 0 {
+    true
+  } else {
+    match self.feed.find(key) {
+      Some(row) => self.forms.retarget(form, row)
+      None => !self.forms.pinned(form)
+    }
   }
+  if accepted {
+    self.selected = key
+    return
+  }
+  self.retarget_refusals = self.retarget_refusals + 1
+  self.selected = self.forms.task_of(form)
+  if self.list_h > 0 {
+    self.host.nb_rt_vlist_set_selected(self.list_h, self.selected) |> ignore
+  }
+}
+
+///|
+/// Advances the bridge. A save that settles (committed, rejected, conflicted
+/// or frozen) re-reads the list, so the next selection of the task is seeded
+/// from what the server now holds, not from the read before the save.
+pub fn SliceController::pump_forms(
+  self : SliceController,
+  transport : &@transport.HttpTransport,
+) -> Unit {
+  let form = self.edit_form()
+  let flying = form > 0 && self.forms.in_flight(form)
+  self.forms.pump(transport)
+  if flying && !self.forms.in_flight(form) {
+    self.feed.request()
+  }
+}
+
+///|
+/// Reloads the edit form from the list when the list holds a newer read of
+/// its task, the draft is untouched and settled, and no IME composition is
+/// open (a reload would discard it). Returns `true` when it reloaded.
+pub fn SliceController::refresh_form(self : SliceController) -> Bool {
+  let form = self.edit_form()
+  guard form > 0 else { return false }
+  guard self.feed.find(self.forms.task_of(form)) is Some(row) else {
+    return false
+  }
+  if self.host.driver().ime_model() is Some({ marked_start, .. }) &&
+    marked_start >= 0 {
+    return false
+  }
+  self.forms.refresh(form, row)
 }
 
 ///|
@@ -239,11 +289,13 @@ pub fn SliceController::tick(
   now_ms : UInt64,
 ) -> Bool {
   guard self.host.state() is Mounted else { return false }
-  self.forms.pump(bridge_transport)
+  self.pump_forms(bridge_transport)
   if self.feed.pump(list_transport, now_ms) {
     self.rows_owed = true
   }
-  let mut changed = false
+  // Every tick, not only when a read lands: a draft that was dirty or
+  // composing then may since have settled.
+  let mut changed = self.refresh_form()
   if self.rows_owed && !self.stress && self.list_h > 0 && self.feed.loads() > 0 {
     let rc = self.host.nb_rt_vlist_set_rows_json(
       self.list_h,

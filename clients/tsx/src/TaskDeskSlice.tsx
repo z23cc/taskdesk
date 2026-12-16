@@ -28,7 +28,12 @@ export function TaskDeskSlice() {
             onClickAction: "select_task",
           }}
           onAction={(action, rowKey) => {
-            if (action === "select_task") setSelectedId(rowKey);
+            if (action !== "select_task") return;
+            // A write in flight or frozen pins the form to its task; the pane
+            // must not name another one, or a save would go to the old task.
+            const status = readFormStatus(edit);
+            if (status.in_flight || status.has_frozen) return;
+            setSelectedId(rowKey);
           }} />
       </Box>
       <Box layout="detail-pane" styleId={23}>

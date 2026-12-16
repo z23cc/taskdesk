@@ -1,5 +1,5 @@
 globalThis.__nbRowTemplatesJson = "{\n  \"version\": 1,\n  \"contract_version\": \"TaskDesk@0.1.0\",\n  \"templates\": [\n    {\n      \"id\": \"task_row\",\n      \"row_height_pt\": 44,\n      \"style_id\": 1,\n      \"selected_style_id\": 2,\n      \"on_click_action\": \"select_task\",\n      \"slots\": [\n        {\n          \"slot_id\": \"primary\",\n          \"field\": \"title\",\n          \"style_id\": 10,\n          \"kind\": \"text\",\n          \"fallback\": \"\"\n        },\n        {\n          \"slot_id\": \"meta\",\n          \"field\": \"status\",\n          \"style_id\": 11,\n          \"kind\": \"text\",\n          \"fallback\": \"\"\n        },\n        {\n          \"slot_id\": \"priority\",\n          \"field\": \"priority\",\n          \"style_id\": 12,\n          \"kind\": \"badge\",\n          \"prefix\": \"P\",\n          \"fallback\": \"\"\n        },\n        {\n          \"slot_id\": \"reviewBadge\",\n          \"field\": \"needs_review\",\n          \"style_id\": 13,\n          \"kind\": \"bool_badge\",\n          \"true_label\": \"REVIEW\",\n          \"false_label\": \"\"\n        }\n      ]\n    }\n  ]\n}\n";
-// ../../../../../../WorkSpace/z23cc/nativebit/tools/nb-tsx/runtime.ts
+// nbtsx-runtime:runtime.ts
 class HostFailure {
   code;
   constructor(code) {
@@ -501,14 +501,18 @@ function createApp(component, manifestJson, hash) {
   };
 }
 
-// src/TaskDeskSlice.tsx
+// nbtsx-src:TaskDeskSlice.tsx
 function TaskDeskSlice() {
   const [selectedId, setSelectedId] = createSignal("");
   const [stress, setStress] = createSignal(false);
   const edit = openForm("tasks_update", "", {});
   return jsx("Box", { ["layout"]: "row-split", ["styleId"]: 20 }, jsx("Box", { ["layout"]: "list-pane", ["styleId"]: 21 }, jsx("Button", { ["action"]: "toggle_stress", ["styleId"]: 22, ["label"]: () => stress() ? "Live tasks" : "100k stress", ["onAction"]: () => setStress(!stress()) }), jsx("VirtualList", { ["id"]: "task_list", ["templateId"]: "task_row", ["rowHeight"]: 44, ["viewportHeight"]: 440, ["styleId"]: 1, ["selectedStyleId"]: 2, ["source"]: stress, ["selected"]: selectedId, ["onAction"]: (action, rowKey) => {
-    if (action === "select_task")
-      setSelectedId(rowKey);
+    if (action !== "select_task")
+      return;
+    const status = readFormStatus(edit);
+    if (status.in_flight || status.has_frozen)
+      return;
+    setSelectedId(rowKey);
   } })), jsx("Box", { ["layout"]: "detail-pane", ["styleId"]: 23 }, jsx("Text", { ["styleId"]: 24, ["text"]: () => selectedId() === "" ? "Select a task" : selectedId() }), jsx("Text", { ["styleId"]: 25, ["text"]: "Title" }), jsx("Field", { ["form"]: edit, ["pointer"]: "/title", ["widget"]: "text" }), jsx("Text", { ["styleId"]: 25, ["text"]: "Status" }), jsx("Field", { ["form"]: edit, ["pointer"]: "/status", ["widget"]: "enum" }), jsx("Text", { ["styleId"]: 25, ["text"]: "Priority" }), jsx("Field", { ["form"]: edit, ["pointer"]: "/priority", ["widget"]: "stepper" }), jsx("Text", { ["styleId"]: 25, ["text"]: "Needs review" }), jsx("Field", { ["form"]: edit, ["pointer"]: "/needs_review", ["widget"]: "checkbox" }), jsx("Text", { ["styleId"]: 25, ["text"]: "Audit note" }), jsx("SecretField", { ["form"]: edit, ["pointer"]: "/audit_note" }), jsx("Button", { ["action"]: "submit_edit", ["styleId"]: 22, ["label"]: "Save Task" }), jsx("Show", { ["when"]: "has_conflict", ["form"]: edit }, jsx("Text", { ["styleId"]: 26, ["text"]: "The task changed on the server." }), jsx("Button", { ["action"]: "conflict_reload", ["styleId"]: 22, ["label"]: "Reload Server" }), jsx("Button", { ["action"]: "conflict_keep", ["styleId"]: 22, ["label"]: "Rebase & Keep Mine" })), jsx("Show", { ["when"]: "has_frozen", ["form"]: edit }, jsx("Text", { ["styleId"]: 26, ["text"]: "The last save has an unknown outcome." }), jsx("Button", { ["action"]: "replay_frozen", ["styleId"]: 22, ["label"]: "Replay Same Key" }), jsx("Button", { ["action"]: "reconcile_frozen", ["styleId"]: 22, ["label"]: "Reconcile Read" }), jsx("Button", { ["action"]: "mark_reconciled", ["styleId"]: 22, ["label"]: "Mark Reconciled", ["onAction"]: () => resolveFrozen(readFormStatus(edit).frozen_intent_h, "mark_reconciled") }), jsx("Button", { ["action"]: "abandon_frozen", ["styleId"]: 22, ["label"]: "Abandon", ["onAction"]: () => resolveFrozen(readFormStatus(edit).frozen_intent_h, "abandon") }))));
 }
 

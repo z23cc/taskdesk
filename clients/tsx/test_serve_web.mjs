@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer, request } from "node:http";
 import { test } from "node:test";
-import { classify, startServer } from "./serve_web.mjs";
+import { classify, parseArgs, startServer } from "./serve_web.mjs";
 
 const LOOPBACK = "127.0.0.1";
 const TOKEN = "test-config-token";
@@ -31,9 +31,54 @@ test("classify refuses non-origin targets, unsafe paths and query credentials", 
   }
 });
 
+test("classify refuses encoded, separator and renamed query credentials", () => {
+  for (const target of [
+    "/tasks?%74oken=test",
+    "/tasks?%2574oken=test",
+    "/tasks?token%3Dtest",
+    "/tasks?view=full%26token%3Dtest",
+    "/tasks?view=full;token=test",
+    "/events?Access-Token=test",
+    "/events?accessToken=test",
+    "/events?id_token=test",
+    "/mcp?x-auth=test",
+    "/mcp?Bearer=test",
+    "/tasks?view=full&auth+=test",
+  ]) {
+    const result = classify("GET", target);
+    assert.equal(result.kind, "reject", target);
+    assert.equal(result.status, 400, target);
+    assert.match(result.reason, /Authorization header/, target);
+  }
+  for (const target of ["/tasks?view=%ZZ", "/tasks?%E0%A4%A=1"]) {
+    assert.deepEqual(
+      classify("GET", target),
+      { kind: "reject", status: 400, reason: "malformed query encoding" },
+      target,
+    );
+  }
+});
+
+test("parseArgs accepts only loopback upstreams with a port in 1..=65535", () => {
+  for (const upstream of ["127.0.0.1:0", "127.0.0.1:65536", "localhost:99999", "example.com:80"]) {
+    assert.throws(() => parseArgs(["--upstream", upstream]), /--upstream/, upstream);
+  }
+  assert.throws(() => parseArgs(["--upstream", "127.0.0.1:8787", "--listen", "70000"]), /--listen/);
+  for (const [upstream, host, port] of [
+    ["127.0.0.1:1", "127.0.0.1", 1],
+    ["localhost:65535", "localhost", 65535],
+    ["[::1]:8787", "::1", 8787],
+  ]) {
+    const options = parseArgs(["--upstream", upstream]);
+    assert.equal(options.upstreamHost, host);
+    assert.equal(options.upstreamPort, port);
+  }
+});
+
 test("classify preserves origin-form API targets", () => {
   for (const [method, path, query = ""] of [
     ["GET", "/tasks", "?q=hello%20world"],
+    ["GET", "/tasks", "?q=author%3Dme;author=you"],
     ["PATCH", "/tasks/tsk_1-2"],
     ["GET", "/events"],
     ["POST", "/mcp"],
@@ -122,7 +167,7 @@ test("proxy preserves end-to-end request headers and strips hop-by-hop headers",
     body,
     headers: {
       ...forwarded,
-      host: "example.invalid",
+      host: `localhost:${port}`,
       connection: "keep-alive",
       "keep-alive": "timeout=8",
       "proxy-authorization": "Basic proxy-only",
@@ -218,11 +263,66 @@ test("refused upstream connection produces HTTP 502", { timeout: 5_000 }, async 
   assert.match(await read(res), /upstream unavailable/);
 });
 
+function assertPrivate(res) {
+  assert.equal(res.headers["cache-control"], "no-store");
+  assert.equal(res.headers["cross-origin-resource-policy"], "same-origin");
+  assert.equal(res.headers["x-content-type-options"], "nosniff");
+}
+
+test("only the loopback page itself may read the config or reach the API", { timeout: 5_000 }, async (t) => {
+  let reached = 0;
+  const upstreamPort = await upstream(t, (_req, res) => {
+    reached += 1;
+    res.writeHead(200, { "content-type": "application/json", "cache-control": "max-age=600" });
+    res.end("{}");
+  });
+  const port = await proxy(t, upstreamPort);
+  const page = `http://127.0.0.1:${port}`;
+  const refused = [
+    { host: `rebound.example:${port}` },
+    { host: "127.0.0.1:1" },
+    { host: `127.0.0.1:${port}.evil.example` },
+    { "sec-fetch-site": "cross-site" },
+    { "sec-fetch-site": "same-site" },
+    { origin: "http://rebound.example" },
+    { origin: `http://rebound.example:${port}` },
+    { origin: "null" },
+    { origin: `https://127.0.0.1:${port}` },
+  ];
+  for (const path of ["/config.json", "/tasks"]) {
+    for (const headers of refused) {
+      const res = await send(port, path, { headers });
+      assertResponse(res, 403);
+      assertPrivate(res);
+      assert.ok(!(await read(res)).includes(TOKEN), `${path} ${JSON.stringify(headers)}`);
+    }
+  }
+  const navigated = await send(port, "/config.json", {
+    headers: { "sec-fetch-mode": "navigate", "sec-fetch-site": "none" },
+  });
+  assertResponse(navigated, 403);
+  assert.ok(!(await read(navigated)).includes(TOKEN));
+  assert.equal(reached, 0);
+
+  const pageHeaders = { origin: page, "sec-fetch-site": "same-origin", "sec-fetch-mode": "cors" };
+  for (const host of [`127.0.0.1:${port}`, `localhost:${port}`, `LOCALHOST:${port}`]) {
+    const config = await send(port, "/config.json", { headers: { ...pageHeaders, host } });
+    assertResponse(config, 200);
+    assertPrivate(config);
+    assert.deepEqual(JSON.parse(await read(config)), { token: TOKEN });
+  }
+  const api = await send(port, "/tasks", { headers: pageHeaders });
+  assertResponse(api, 200);
+  assertPrivate(api);
+  await read(api);
+  assert.equal(reached, 1);
+});
+
 test("config returns a token in non-cacheable JSON and the server emits no token URL", { timeout: 5_000 }, async (t) => {
   const port = await proxy(t, 0);
   const config = await send(port, "/config.json");
   assertResponse(config, 200);
-  assert.equal(config.headers["cache-control"], "no-store");
+  assertPrivate(config);
   assert.deepEqual(JSON.parse(await read(config)), { token: TOKEN });
 
   for (const [path, code] of [

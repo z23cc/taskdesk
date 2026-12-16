@@ -11,6 +11,9 @@ fn ScriptedTransport::new() -> ScriptedTransport {
 
 ///|
 impl @transport.HttpTransport for ScriptedTransport with fn poll(self, pending) {
+  if pending.is_empty() {
+    return None
+  }
   guard pending is [(ticket, request)] else { panic() }
   if !(self.requests.last() is Some((previous, _)) && previous == ticket) {
     self.requests.push((ticket, request))

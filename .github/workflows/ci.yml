@@ -120,6 +120,10 @@ jobs:
         working-directory: taskdesk
         run: python3 scripts/verify_e2e.py
 
+      - name: Test the TSX Web dev server (loopback guard, proxy, query credentials)
+        working-directory: taskdesk
+        run: node --test clients/tsx/test_serve_web.mjs
+
       - name: Check, test and build the macOS desktop
         if: runner.os == 'macOS'
         working-directory: taskdesk/desktop

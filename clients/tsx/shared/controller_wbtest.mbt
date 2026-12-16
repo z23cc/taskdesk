@@ -1,0 +1,282 @@
+///|
+/// The bundle's mount, reduced to what the controller depends on: the one
+/// `tasks_update` form, opened empty, and the task list.
+priv struct MountBundle {
+  host : Ref[@runtime_abi.RuntimeHost?]
+  mut list_h : Int32
+}
+
+///|
+impl @runtime_abi.BundlePort for MountBundle with fn load(_, _) {
+  0
+}
+
+///|
+impl @runtime_abi.BundlePort for MountBundle with fn mount(self, scope, node) {
+  guard self.host.val is Some(host) else { return -1 }
+  let form = host.nb_rt_open_form(EDIT_OP, "", "{}")
+  guard form > 0 else { return form }
+  self.list_h = host.nb_rt_mount_vlist(scope, node, 7, 0, "task_row", 400.0)
+  guard self.list_h > 0 else { return self.list_h }
+  0
+}
+
+///|
+impl @runtime_abi.BundlePort for MountBundle with fn dispatch(_, _, _, _) {
+  0
+}
+
+///|
+impl @runtime_abi.BundlePort for MountBundle with fn flush(_) {
+  0
+}
+
+///|
+impl @runtime_abi.BundlePort for MountBundle with fn drain(_, _) {
+  0
+}
+
+///|
+impl @runtime_abi.BundlePort for MountBundle with fn dispose(_, _) {
+  0
+}
+
+///|
+impl @runtime_abi.BundlePort for MountBundle with fn close(_) {
+  0
+}
+
+///|
+let row_templates : String =
+  #|{"version":1,"contract_version":"TaskDesk@0.1.0","templates":[
+  #|{"id":"task_row","row_height_pt":44,"style_id":1,"selected_style_id":2,
+  #|"on_click_action":"select_task","slots":[{"slot_id":"primary",
+  #|"field":"title","style_id":10,"kind":"text","fallback":""}]}]}
+
+///|
+priv struct Rig {
+  ctl : SliceController
+  port : &@runtime_abi.FormPort
+  form : Int32
+  bridge_wire : ScriptedTransport
+  list_wire : ScriptedTransport
+  mut now : UInt64
+}
+
+///|
+/// A mounted controller whose list has landed once with `rows`.
+fn Rig::new(rows : Array[TaskRow]) -> Rig raise {
+  let bridge = @runtime_bridge.RuntimeBridge::new(
+    identity=@headless.IntentScope::new(
+      service_origin="taskdesk-test",
+      tenant="local",
+      subject="human-alice",
+    ),
+    keys=@headless.KeyMint::new(
+      @headless.SequenceKeySource::new(prefix="test-controller-key"),
+    ),
+  )
+  assert_eq(register_taskdesk_ops(bridge), 0)
+  let forms = TaskForms::new(bridge, clock=() => 0UL)
+  let host = @runtime_abi.RuntimeHost::new(
+    @signal.SceneDriver::new(@signal.Graph::new()),
+    @runtime_abi.HostConfig::new(
+      contract_version=CONTRACT_VERSION,
+      contract_sha256=CONTRACT_SHA256,
+      platform="test",
+      write_only_fields=write_only_fields(),
+    ),
+    forms~,
+  )
+  register_styles(host)
+  let bundle = { host: Ref(Some(host)), list_h: 0, }
+  assert_eq(host.load(bundle, row_templates), 0)
+  assert_eq(host.mount(), 0)
+  let ctl = SliceController::new(
+    host,
+    forms,
+    TaskListFeed::new(credentials=@transport.Credentials::none()),
+  )
+  ctl.attach_list(bundle.list_h)
+  ctl.on_mounted()
+  let rig = {
+    ctl,
+    port: forms,
+    form: ctl.edit_form(),
+    bridge_wire: ScriptedTransport::new(),
+    list_wire: ScriptedTransport::new(),
+    now: 0UL,
+  }
+  assert_true(rig.form > 0)
+  rig.list_lands(rows)
+  rig
+}
+
+///|
+fn Rig::tick(self : Rig) -> Unit {
+  self.now = self.now + 1UL
+  self.ctl.tick(self.bridge_wire, self.list_wire, self.now) |> ignore
+}
+
+///|
+/// Runs the list read owed now, answered with `rows`.
+fn Rig::list_lands(self : Rig, rows : Array[TaskRow]) -> Unit raise {
+  let before = self.list_wire.requests.length()
+  self.tick()
+  assert_eq(self.list_wire.requests.length(), before + 1)
+  self.list_wire.reply(
+    @transport.FakeReply::ok({ "items": Json::array(rows.map(task_json)) }),
+  )
+  self.tick()
+  assert_false(self.ctl.feed().active())
+}
+
+///|
+fn second_fixture() -> TaskRow {
+  {
+    ..task_fixture(),
+    id: "tsk_second",
+    title: "第二项 second",
+    priority: 4,
+    revision: 3,
+  }
+}
+
+///|
+test "selecting another row while a save is in flight or frozen keeps the pane on the saving task" {
+  let first = task_fixture()
+  let second = second_fixture()
+  let rig = Rig::new([first, second])
+  rig.ctl.on_selected(first.id)
+  assert_eq(rig.ctl.selected(), first.id)
+  assert_eq(rig.ctl.forms().task_of(rig.form), first.id)
+
+  rig.port.write_field(rig.form, "/title", "Saving on first")
+  assert_eq(rig.port.submit_form(rig.form), 0)
+  rig.tick()
+  assert_true(rig.port.status(rig.form).in_flight)
+  rig.ctl.on_selected(second.id)
+  assert_eq(rig.ctl.selected(), first.id)
+  assert_eq(rig.ctl.forms().task_of(rig.form), first.id)
+  rig.ctl.on_selected("syn-3")
+  assert_eq(rig.ctl.selected(), first.id)
+
+  rig.bridge_wire.completion = Some(Err(Lost(reason="connection dropped")))
+  rig.tick()
+  assert_true(rig.port.status(rig.form).frozen_intent >= 0)
+  rig.ctl.on_selected(second.id)
+  assert_eq(rig.ctl.selected(), first.id)
+  assert_eq(rig.ctl.forms().task_of(rig.form), first.id)
+  assert_true(rig.ctl.state_json().contains("\"retarget_refusals\":3"))
+
+  let frozen = rig.port.status(rig.form).frozen_intent
+  assert_eq(rig.port.resolve_frozen(frozen, 1), 0)
+  rig.bridge_wire.reply(
+    @transport.FakeReply::ok(
+      task_json({ ..first, title: "Saving on first", revision: 2, }),
+    ),
+  )
+  rig.tick()
+  assert_false(rig.port.status(rig.form).in_flight)
+  for sent in rig.bridge_wire.requests {
+    assert_eq(sent.1.path, "/tasks/tsk_first")
+  }
+  rig.ctl.on_selected(second.id)
+  assert_eq(rig.ctl.selected(), second.id)
+  assert_eq(rig.ctl.forms().task_of(rig.form), second.id)
+}
+
+///|
+test "a clean form follows newer list reads; a dirty or older one is kept" {
+  let first = task_fixture()
+  let rig = Rig::new([first])
+  rig.ctl.on_selected(first.id)
+  assert_eq(rig.port.read_field(rig.form, "/title"), first.title)
+
+  rig.ctl.on_change_event("1")
+  rig.list_lands([
+    {
+      ..first,
+      title: "服务器 changed",
+      status: "blocked",
+      priority: 5,
+      needs_review: true,
+      revision: 2,
+    },
+  ])
+  assert_eq(rig.port.read_field(rig.form, "/title"), "服务器 changed")
+  assert_eq(rig.port.read_field(rig.form, "/status"), "blocked")
+  assert_eq(rig.port.read_field(rig.form, "/priority"), "5")
+  assert_eq(rig.port.read_field(rig.form, "/needs_review"), "true")
+  assert_eq(rig.port.read_field(rig.form, "/expected_revision"), "2")
+  assert_false(rig.port.status(rig.form).dirty)
+  // Once caught up, ticks leave the form alone: no reopen per tick.
+  let settled = rig.ctl.forms().bridge_h(rig.form)
+  for _ in 0..<4 {
+    rig.tick()
+  }
+  assert_eq(rig.ctl.forms().bridge_h(rig.form), settled)
+
+  rig.ctl.on_change_event("2")
+  rig.list_lands([{ ..first, title: "older read", revision: 1, }])
+  assert_eq(rig.port.read_field(rig.form, "/title"), "服务器 changed")
+  assert_eq(rig.port.read_field(rig.form, "/expected_revision"), "2")
+
+  rig.port.write_field(rig.form, "/title", "mine")
+  rig.ctl.on_change_event("3")
+  rig.list_lands([{ ..first, title: "other writer", revision: 3, }])
+  assert_eq(rig.port.read_field(rig.form, "/title"), "mine")
+  assert_eq(rig.port.read_field(rig.form, "/expected_revision"), "2")
+  assert_true(rig.port.status(rig.form).dirty)
+}
+
+///|
+test "re-selecting the shown task reloads it from a newer list read" {
+  let first = task_fixture()
+  let rig = Rig::new([first])
+  rig.ctl.on_selected(first.id)
+  rig.port.write_field(rig.form, "/title", "typed")
+  rig.ctl.on_change_event("1")
+  rig.list_lands([{ ..first, title: "newer", revision: 2, }])
+  assert_eq(rig.port.read_field(rig.form, "/title"), "typed")
+  // The draft is dropped back to the older read; picking the task again
+  // brings in the newer one without waiting for the next tick.
+  assert_true(rig.ctl.forms().retarget(rig.form, first))
+  assert_eq(rig.port.read_field(rig.form, "/title"), first.title)
+  rig.ctl.on_selected(first.id)
+  assert_eq(rig.port.read_field(rig.form, "/title"), "newer")
+  assert_eq(rig.port.read_field(rig.form, "/expected_revision"), "2")
+}
+
+///|
+test "a saved task is not reverted by switching away and back" {
+  let first = task_fixture()
+  let second = second_fixture()
+  let rig = Rig::new([first, second])
+  rig.ctl.on_selected(first.id)
+  rig.port.write_field(rig.form, "/title", "Saved title")
+  assert_eq(rig.port.submit_form(rig.form), 0)
+  rig.tick()
+  rig.bridge_wire.reply(
+    @transport.FakeReply::ok(
+      task_json({ ..first, title: "Saved title", revision: 2, }),
+    ),
+  )
+  rig.tick()
+  assert_eq(rig.port.status(rig.form), @runtime_abi.FormStatus::idle())
+  // The settled save re-reads the list without any change event.
+  assert_true(rig.ctl.feed().active())
+  rig.list_wire.reply(
+    @transport.FakeReply::ok({
+      "items": Json::array(
+        [{ ..first, title: "Saved title", revision: 2, }, second].map(task_json),
+      ),
+    }),
+  )
+  rig.tick()
+  rig.ctl.on_selected(second.id)
+  assert_eq(rig.port.read_field(rig.form, "/title"), second.title)
+  rig.ctl.on_selected(first.id)
+  assert_eq(rig.port.read_field(rig.form, "/title"), "Saved title")
+  assert_eq(rig.port.read_field(rig.form, "/expected_revision"), "2")
+}

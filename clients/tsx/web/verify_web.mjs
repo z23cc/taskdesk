@@ -312,10 +312,13 @@ async function scenarios(call, url, env, tmp, h) {
     secret_hidden: hiddenKeep,
   };
   console.log(`[web] B3_409_KEEP ${JSON.stringify(seen.B3_409_KEEP)}`);
+  // The local edit comes first: an untouched form follows the MCP write
+  // instead of conflicting with it.
   const reloadSource = `MCP reload source ${nonce}`;
-  await externalWrite(imeTask, reloadSource);
   await axSet(`__b3.fieldAfter("Title")`, "本地修改 local edit");
   await wait("the local edit", `__taskdesk.formStatus().dirty`, 5_000);
+  await externalWrite(imeTask, reloadSource);
+  if (await field("/title") !== "本地修改 local edit") throw new Error("web: the MCP write overwrote the dirty draft");
   await press("Save Task");
   await wait("the second 409", `__taskdesk.formStatus().has_conflict`);
   await press("Reload Server");
@@ -358,6 +361,36 @@ async function scenarios(call, url, env, tmp, h) {
   await press("Save Task");
   await wait("the frozen write", `__taskdesk.state().form.has_frozen`, 30_000);
   const hiddenDrop = await hidden(dropSecret);
+  // The frozen write pins the form to its task: picking another row is
+  // refused, and the pane keeps naming the task a replay would write.
+  const pinnedBefore = await ev(`__taskdesk.dispatches().length`);
+  const otherRow = (await state()).rows.find((r) => r.id !== dropTask);
+  await click(`__b3.option(${JSON.stringify(otherRow.title)})`);
+  await frames(4);
+  const pinned = await ev(`(() => {
+    const s = __taskdesk.state();
+    const other = ${JSON.stringify(otherRow.id)};
+    const labels = __b3.nodes().map((el) => el.getAttribute("aria-label"));
+    return {
+      task: ${JSON.stringify(dropTask)},
+      clicked: other,
+      dispatched: __taskdesk.dispatches().slice(${pinnedBefore}),
+      selected: __taskdesk.wasm.td_selected_key(),
+      host_selected: s.selected,
+      form_task: s.form.task,
+      pane_names_task: labels.includes(${JSON.stringify(dropTask)}),
+      pane_names_clicked: labels.includes(other),
+    };
+  })()`);
+  if (
+    !pinned.dispatched.some(([action, key]) => action === "select_task" && key === pinned.clicked) ||
+    pinned.selected !== dropTask || pinned.host_selected !== dropTask || pinned.form_task !== dropTask ||
+    !pinned.pane_names_task || pinned.pane_names_clicked
+  ) {
+    throw new Error(`web: a frozen write let the selection move: ${JSON.stringify(pinned)}`);
+  }
+  seen.B3_S4_PINNED = pinned;
+  console.log(`[web] B3_S4_PINNED ${JSON.stringify(pinned)}`);
   const lost = h.lostWriteFacts(env.db, dropTask);
   lost.proxy = await env.proxy.state();
   seen.B3_AWAIT_RESTART = { task: dropTask, frozen_key_masked: (await status()).frozen_key, secret_hidden: hiddenDrop };

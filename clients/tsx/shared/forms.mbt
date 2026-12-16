@@ -102,8 +102,7 @@ pub fn TaskForms::retarget(
   row : TaskRow,
 ) -> Bool {
   guard self.slots.get(form) is Some(slot) else { return false }
-  if self.bridge.form_status(slot.bridge_h) is Some(st) &&
-    (st.in_flight || st.has_frozen) {
+  if self.pinned(form) {
     return false
   }
   let next = self.bridge.open_form(
@@ -116,6 +115,68 @@ pub fn TaskForms::retarget(
   slot.bridge_h = next
   slot.task_id = row.id
   true
+}
+
+///|
+/// Whether slot `form` has a write on the wire or frozen. Such a slot stays on
+/// its task until the write settles, so the selection must stay there too.
+pub fn TaskForms::pinned(self : TaskForms, form : Int32) -> Bool {
+  self.bridge.form_status(self.bridge_h(form)) is Some(st) &&
+  (st.in_flight || st.has_frozen)
+}
+
+///|
+/// Whether slot `form` has a write on the wire.
+pub fn TaskForms::in_flight(self : TaskForms, form : Int32) -> Bool {
+  self.bridge.form_status(self.bridge_h(form)) is Some(st) && st.in_flight
+}
+
+///|
+/// Reloads slot `form` from `row`, a newer list read of the task it edits.
+/// Only an untouched, settled draft is reloaded: not dirty, nothing in
+/// flight, no conflict or frozen write. A row older than the draft's base
+/// (a list read that raced the form's own save) never rolls it back. Returns
+/// `true` when the slot was reloaded.
+pub fn TaskForms::refresh(
+  self : TaskForms,
+  form : Int32,
+  row : TaskRow,
+) -> Bool {
+  guard self.slots.get(form) is Some(slot) && slot.task_id == row.id else {
+    return false
+  }
+  guard self.bridge.form_status(slot.bridge_h) is Some(st) &&
+    !st.dirty &&
+    !st.in_flight &&
+    !st.has_conflict &&
+    !st.has_frozen else {
+    return false
+  }
+  let base = match self.bridge.read_field(slot.bridge_h, "/expected_revision") {
+    Some(text) =>
+      match @transport.parse_body(text) {
+        Parsed(Number(n, ..)) => Some(n.to_int())
+        _ => None
+      }
+    None => None
+  }
+  match base {
+    Some(base) if row.revision < base => return false
+    Some(base) if row.revision == base && self.shows(slot.bridge_h, row) =>
+      return false
+    _ => ()
+  }
+  self.retarget(form, row)
+}
+
+///|
+/// Whether bridge form `form_h` holds exactly `row`'s readable fields.
+fn TaskForms::shows(self : TaskForms, form_h : Int32, row : TaskRow) -> Bool {
+  let read = (pointer : String) => self.bridge.read_field(form_h, pointer)
+  read("/title") == Some(row.title) &&
+  read("/status") == Some(row.status) &&
+  read("/priority") == Some(row.priority.to_string()) &&
+  read("/needs_review") == Some(row.needs_review.to_string())
 }
 
 ///|

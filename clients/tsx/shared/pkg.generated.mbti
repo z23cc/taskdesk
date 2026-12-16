@@ -59,6 +59,8 @@ pub fn SliceController::on_link(Self, String) -> Unit
 pub fn SliceController::on_mounted(Self) -> Unit
 pub fn SliceController::on_selected(Self, String) -> Unit
 pub fn SliceController::on_stress(Self, Bool) -> Unit
+pub fn SliceController::pump_forms(Self, &@transport.HttpTransport) -> Unit
+pub fn SliceController::refresh_form(Self) -> Bool
 pub fn SliceController::selected(Self) -> String
 pub fn SliceController::state_json(Self) -> String
 pub fn SliceController::stress(Self) -> Bool
@@ -68,10 +70,13 @@ pub struct TaskForms {
   // private fields
 }
 pub fn TaskForms::bridge(Self) -> @runtime_bridge.RuntimeBridge
+pub fn TaskForms::in_flight(Self, Int32) -> Bool
 pub fn TaskForms::new(@runtime_bridge.RuntimeBridge, clock~ : () -> UInt64) -> Self
 pub fn TaskForms::open_slots(Self, String) -> Array[Int32]
 pub fn TaskForms::persistable_snapshot(Self, Int32) -> @json.Json?
+pub fn TaskForms::pinned(Self, Int32) -> Bool
 pub fn TaskForms::pump(Self, &@transport.HttpTransport, budget? : Int32) -> Unit
+pub fn TaskForms::refresh(Self, Int32, TaskRow) -> Bool
 pub fn TaskForms::retarget(Self, Int32, TaskRow) -> Bool
 pub fn TaskForms::task_of(Self, Int32) -> String
 pub impl @runtime_abi.FormPort for TaskForms

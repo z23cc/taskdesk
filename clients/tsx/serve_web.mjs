@@ -12,6 +12,11 @@
 // is only ever an Authorization header: a request carrying one in its query
 // string is refused, and the page learns it from /config.json.
 //
+// Only the page this server itself serves may talk to it: the Host header must
+// name the loopback listener (no DNS-rebound name), an Origin must be that
+// loopback origin, and a cross-site or same-site fetch is refused. The config
+// is never handed to a navigation either, so no other tab can read the token.
+//
 // An upstream that resets a connection after the request went out leaves the
 // write's outcome unknown, so the browser's connection is destroyed rather
 // than answered: a synthetic 502 would turn "unknown" into "failed".
@@ -35,9 +40,23 @@ const HOP_BY_HOP = new Set([
 ]);
 const API_PATH = /^\/(?:tasks(?:\/[A-Za-z0-9_-]+)?|events|mcp)$/;
 const NATIVEBIT_MODULE = /^\/platform\/(?:web|web_signal)\/js\/nb_[a-z0-9_]+\.mjs$|^\/platform\/web\/http_client\.mjs$/;
-const SECRET_QUERY = /(?:^|&)(?:token|access_token|auth|authorization|bearer)=/i;
+// Matched against a parameter name lowercased and stripped to [a-z0-9], so
+// `access_token`, `Access-Token`, `accessToken`, `id_token`, `x-auth` and
+// `Authorization` all match, and `author` does not.
+const SECRET_NAME = /token|bearer|authoriz|auth$/;
+const LOOPBACK_HOSTS = ["127.0.0.1", "localhost", "[::1]"];
+const PRIVATE_HEADERS = {
+  "cache-control": "no-store",
+  "cross-origin-resource-policy": "same-origin",
+  "x-content-type-options": "nosniff",
+};
 
-function parseArgs(argv) {
+function parsePort(text, { min }) {
+  const port = /^\d{1,5}$/.test(text) ? Number(text) : NaN;
+  return port >= min && port <= 65535 ? port : undefined;
+}
+
+export function parseArgs(argv) {
   const options = {
     listen: 0,
     upstream: undefined,
@@ -47,17 +66,73 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i += 2) {
     const [flag, value] = [argv[i], argv[i + 1]];
     if (value === undefined) throw new Error(`${flag} needs a value`);
-    if (flag === "--listen") options.listen = Number(value);
-    else if (flag === "--upstream") options.upstream = value;
+    if (flag === "--listen") {
+      options.listen = parsePort(value, { min: 0 });
+      if (options.listen === undefined) throw new Error("--listen must be a port in 0..=65535");
+    } else if (flag === "--upstream") options.upstream = value;
     else if (flag === "--wasm") options.wasm = resolve(value);
     else if (flag === "--nativebit") options.nativebit = resolve(value);
     else throw new Error(`unknown flag ${flag}`);
   }
   const match = /^(127\.0\.0\.1|localhost|\[::1\]):(\d{1,5})$/.exec(options.upstream ?? "");
-  if (!match) throw new Error("--upstream must be a loopback host:port");
+  const upstreamPort = match ? parsePort(match[2], { min: 1 }) : undefined;
+  if (upstreamPort === undefined) {
+    throw new Error("--upstream must be a loopback host:port with a port in 1..=65535");
+  }
   options.upstreamHost = match[1] === "[::1]" ? "::1" : match[1];
-  options.upstreamPort = Number(match[2]);
+  options.upstreamPort = upstreamPort;
   return options;
+}
+
+/**
+ * Whether a query string smuggles a credential: some parameter name, after
+ * percent-decoding, is a token, auth or bearer name. `&` and `;` both separate
+ * parameters, and the decoded segment is split again so `token%3D...` is a
+ * name too. Returns `"malformed"` for an invalid percent-encoding.
+ */
+export function querySecret(query) {
+  for (const segment of query.split(/[&;]/)) {
+    let layer = segment;
+    for (let depth = 0; depth < 4; depth++) {
+      const names = layer.split("=").slice(0, -1);
+      if (names.some((name) => SECRET_NAME.test(name.toLowerCase().replace(/[^a-z0-9]/g, "")))) {
+        return true;
+      }
+      let decoded;
+      try {
+        decoded = decodeURIComponent(layer.replace(/\+/g, " "));
+      } catch {
+        if (depth === 0) return "malformed";
+        break;
+      }
+      if (decoded === layer) break;
+      layer = decoded;
+    }
+  }
+  return false;
+}
+
+/**
+ * Refuses a request not made by this server's own page: `{ status, reason }`,
+ * or `undefined` to serve it. `port` is the port the server listens on.
+ */
+export function admit(headers, kind, port) {
+  const host = (headers.host ?? "").toLowerCase();
+  if (!LOOPBACK_HOSTS.some((name) => host === `${name}:${port}`)) {
+    return { status: 403, reason: "Host must name the loopback listener" };
+  }
+  const site = headers["sec-fetch-site"];
+  if (site === "cross-site" || site === "same-site") {
+    return { status: 403, reason: "cross-site requests refused" };
+  }
+  const origin = headers.origin;
+  if (origin !== undefined && !LOOPBACK_HOSTS.some((name) => origin === `http://${name}:${port}`)) {
+    return { status: 403, reason: "Origin must be the loopback listener" };
+  }
+  if (kind === "config" && headers["sec-fetch-mode"] === "navigate") {
+    return { status: 403, reason: "config is not a page" };
+  }
+  return undefined;
 }
 
 /** Maps a static request path to a file, or `undefined` if it is not served. */
@@ -87,7 +162,11 @@ export function classify(method, target) {
   if (/%|\\|\/\.{1,2}(?:\/|$)/.test(path)) {
     return { kind: "reject", status: 400, reason: "encoded or dot path segments refused" };
   }
-  if (SECRET_QUERY.test(query)) {
+  const secret = querySecret(query);
+  if (secret === "malformed") {
+    return { kind: "reject", status: 400, reason: "malformed query encoding" };
+  }
+  if (secret) {
     return { kind: "reject", status: 400, reason: "credentials belong in the Authorization header" };
   }
   if (API_PATH.test(path)) return { kind: "api", path, target };
@@ -99,7 +178,7 @@ export function classify(method, target) {
 }
 
 function refuse(res, status, reason) {
-  res.writeHead(status, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });
+  res.writeHead(status, { ...PRIVATE_HEADERS, "content-type": "text/plain; charset=utf-8" });
   res.end(reason + "\n");
 }
 
@@ -127,7 +206,7 @@ function proxy(req, res, route, options) {
     for (const [name, value] of Object.entries(reply.headers)) {
       if (!HOP_BY_HOP.has(name)) headers[name] = value;
     }
-    res.writeHead(reply.statusCode ?? 502, headers);
+    res.writeHead(reply.statusCode ?? 502, { ...headers, ...PRIVATE_HEADERS });
     res.flushHeaders();
     reply.on("data", (chunk) => res.write(chunk));
     reply.on("end", () => res.end());
@@ -158,9 +237,11 @@ export async function startServer(options) {
     res.shouldKeepAlive = false;
     const route = classify(req.method, req.url);
     if (route.kind === "reject") return refuse(res, route.status, route.reason);
+    const refused = admit(req.headers, route.kind, server.address().port);
+    if (refused) return refuse(res, refused.status, refused.reason);
     if (route.kind === "api") return proxy(req, res, route, options);
     if (route.kind === "config") {
-      res.writeHead(200, { "content-type": TYPES[".json"], "cache-control": "no-store" });
+      res.writeHead(200, { ...PRIVATE_HEADERS, "content-type": TYPES[".json"] });
       res.end(JSON.stringify({ token: options.token }));
       return;
     }
