@@ -49,8 +49,11 @@ const HELPERS = `globalThis.__b3 = (() => {
 
 // Each round gets a fresh Wasm instance and a fresh bundle module instance
 // (a distinct query string), with the page's real shaper and renderer on a
-// detached canvas; input, IME and AX imports are inert.
-const LIFECYCLE_ROUNDS = `(async () => {
+// detached canvas; input, IME and AX imports are inert. The rounds run in
+// batches so that each evaluate stays well under COMMAND_TIMEOUT_MS on a slow
+// CI runner.
+const LIFECYCLE_BATCH = 50;
+const LIFECYCLE_SETUP = `(async () => {
   const { instantiateTsxApp } = await import("/platform/web_signal/js/nb_tsx_web_host.mjs");
   const { createShaper } = await import("/platform/web/js/nb_text_shaper.mjs");
   const { createRenderer } = await import("/platform/web/js/nb_canvas_renderer.mjs");
@@ -60,8 +63,21 @@ const LIFECYCLE_ROUNDS = `(async () => {
   const needed = WebAssembly.Module.imports(module)
     .filter((entry) => entry.module === "host" && entry.kind === "function" && !entry.name.startsWith("nb_app_"))
     .map((entry) => entry.name);
-  const peak = { handles: 0, nodes: 0 }, after_dispose = { handles: 0, nodes: 0 };
-  for (let round = 0; round < ${LIFECYCLE_COUNT}; round++) {
+  globalThis.__b5 = {
+    instantiateTsxApp, createShaper, createRenderer, module, templatesJson, needed,
+    rounds: 0, peak: { handles: 0, nodes: 0 }, after_dispose: { handles: 0, nodes: 0 },
+  };
+  return true;
+})()`;
+const LIFECYCLE_RESULT = `(() => {
+  const { rounds, peak, after_dispose } = globalThis.__b5;
+  delete globalThis.__b5;
+  return { rounds, peak, after_dispose };
+})()`;
+const lifecycleRounds = (from, to) => `(async () => {
+  const { instantiateTsxApp, createShaper, createRenderer, module, templatesJson, needed, peak, after_dispose } = globalThis.__b5;
+  for (let round = ${from}; round < ${to}; round++) {
+    if (round !== globalThis.__b5.rounds) throw new Error("round " + round + ": expected round " + globalThis.__b5.rounds);
     const { default: app } = await import("/dist/app.bundle.js?round=" + round);
     const canvas = document.createElement("canvas");
     const shaper = createShaper(), renderer = createRenderer(canvas, shaper);
@@ -79,8 +95,9 @@ const LIFECYCLE_ROUNDS = `(async () => {
     if (after_dispose.handles !== 0 || after_dispose.nodes !== 0) {
       throw new Error("round " + round + ": after dispose " + JSON.stringify(after_dispose));
     }
+    globalThis.__b5.rounds = round + 1;
   }
-  return { rounds: ${LIFECYCLE_COUNT}, peak, after_dispose };
+  return true;
 })()`;
 
 async function withChrome(tsx, exercise) {
@@ -631,9 +648,13 @@ async function scenarios(page, url, env, tmp, h, browser) {
   // (5) The 16 ms / 32 MiB limits belong to QuickJS (macOS). The browser's
   // half: 1,000 instances of the same module and bundle, each mounted,
   // stepped and disposed, leave no live handle or scene node behind.
-  seen.B3_S5 = await ev(LIFECYCLE_ROUNDS);
+  await ev(LIFECYCLE_SETUP);
+  for (let from = 0; from < LIFECYCLE_COUNT; from += LIFECYCLE_BATCH) {
+    await ev(lifecycleRounds(from, Math.min(from + LIFECYCLE_BATCH, LIFECYCLE_COUNT)));
+  }
+  seen.B3_S5 = await ev(LIFECYCLE_RESULT);
   console.log(`[${browser}] B3_S5 ${JSON.stringify(seen.B3_S5)}`);
-  if (seen.B3_S5.peak.handles === 0) {
+  if (seen.B3_S5.rounds !== LIFECYCLE_COUNT || seen.B3_S5.peak.handles === 0) {
     throw new Error(`web S5: ${JSON.stringify(seen.B3_S5)}`);
   }
 
