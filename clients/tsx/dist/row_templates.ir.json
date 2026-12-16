@@ -1,0 +1,45 @@
+{
+  "version": 1,
+  "contract_version": "TaskDesk@0.1.0",
+  "templates": [
+    {
+      "id": "task_row",
+      "row_height_pt": 44,
+      "style_id": 1,
+      "selected_style_id": 2,
+      "on_click_action": "select_task",
+      "slots": [
+        {
+          "slot_id": "primary",
+          "field": "title",
+          "style_id": 10,
+          "kind": "text",
+          "fallback": ""
+        },
+        {
+          "slot_id": "meta",
+          "field": "status",
+          "style_id": 11,
+          "kind": "text",
+          "fallback": ""
+        },
+        {
+          "slot_id": "priority",
+          "field": "priority",
+          "style_id": 12,
+          "kind": "badge",
+          "prefix": "P",
+          "fallback": ""
+        },
+        {
+          "slot_id": "reviewBadge",
+          "field": "needs_review",
+          "style_id": 13,
+          "kind": "bool_badge",
+          "true_label": "REVIEW",
+          "false_label": ""
+        }
+      ]
+    }
+  ]
+}

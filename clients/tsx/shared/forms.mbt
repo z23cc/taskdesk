@@ -1,0 +1,271 @@
+// `op_binding/runtime_bridge::RuntimeBridge` behind
+// `nativebit/runtime_abi::FormPort`.
+//
+// The port ids `RuntimeHost` sees are slots of this adapter, not bridge
+// handles: script opens its one `tasks_update` form at mount, with an empty
+// seed, and selecting a task later retargets the slot to a fresh bridge form
+// seeded from that task. The slot id `RuntimeHost` holds never changes, so
+// its bound widgets simply reload from the new draft.
+
+///|
+priv struct Slot {
+  op_name : String
+  mut bridge_h : Int32
+  mut task_id : String
+}
+
+///|
+pub struct TaskForms {
+  priv bridge : @runtime_bridge.RuntimeBridge
+  priv contracts : Map[String, @headless.OpContract]
+  priv slots : Map[Int32, Slot]
+  priv mut next_id : Int32
+  priv clock : () -> UInt64
+}
+
+///|
+/// Wraps `bridge`, which must already hold the five TaskDesk operations
+/// (`register_taskdesk_ops`). `clock` is the millisecond clock the bridge's
+/// retry and reconciliation timing reads.
+pub fn TaskForms::new(
+  bridge : @runtime_bridge.RuntimeBridge,
+  clock~ : () -> UInt64,
+) -> TaskForms {
+  {
+    bridge,
+    contracts: {
+      "tasks_update": @headless.OpContract::of_spec(
+        @td_spec.tasks_update_spec(),
+        contract_rev=CONTRACT_REV,
+        revision_pointer="/expected_revision",
+      ),
+    },
+    slots: Map([]),
+    next_id: 1,
+    clock,
+  }
+}
+
+///|
+pub fn TaskForms::bridge(self : TaskForms) -> @runtime_bridge.RuntimeBridge {
+  self.bridge
+}
+
+///|
+fn TaskForms::bridge_h(self : TaskForms, form : Int32) -> Int32 {
+  match self.slots.get(form) {
+    Some(slot) => slot.bridge_h
+    None => @runtime_abi.ERR_STALE_HANDLE
+  }
+}
+
+///|
+/// The task the slot `form` edits, `""` before one was selected.
+pub fn TaskForms::task_of(self : TaskForms, form : Int32) -> String {
+  match self.slots.get(form) {
+    Some(slot) => slot.task_id
+    None => ""
+  }
+}
+
+///|
+/// The slots open for `op_name`, oldest first.
+pub fn TaskForms::open_slots(
+  self : TaskForms,
+  op_name : String,
+) -> Array[Int32] {
+  let out = []
+  for id, slot in self.slots {
+    if slot.op_name == op_name {
+      out.push(id)
+    }
+  }
+  out.sort()
+  out
+}
+
+///|
+/// The persistence-safe draft snapshot of slot `form`.
+pub fn TaskForms::persistable_snapshot(self : TaskForms, form : Int32) -> Json? {
+  self.bridge.persistable_snapshot(self.bridge_h(form))
+}
+
+///|
+/// Points slot `form` at `row`: a fresh bridge form seeded with the task's
+/// readable fields and based on its revision. Refused (`false`) while a write
+/// of the slot is in flight or frozen, so no intent is ever orphaned; a dirty
+/// draft of the previous task is discarded, since picking another task is an
+/// explicit user choice.
+pub fn TaskForms::retarget(
+  self : TaskForms,
+  form : Int32,
+  row : TaskRow,
+) -> Bool {
+  guard self.slots.get(form) is Some(slot) else { return false }
+  if self.bridge.form_status(slot.bridge_h) is Some(st) &&
+    (st.in_flight || st.has_frozen) {
+    return false
+  }
+  let next = self.bridge.open_form(
+    slot.op_name,
+    row.revision.to_string(),
+    edit_seed(row),
+  )
+  guard next > 0 else { return false }
+  self.bridge.close_form(slot.bridge_h) |> ignore
+  slot.bridge_h = next
+  slot.task_id = row.id
+  true
+}
+
+///|
+/// Advances the bridge's transport by up to `budget` completions. Returns how
+/// many it took. `pump` takes at most one completion per call.
+pub fn TaskForms::pump(
+  self : TaskForms,
+  transport : &@transport.HttpTransport,
+  budget~ : Int32 = 8,
+) -> Unit {
+  for _ in 0..<budget {
+    self.bridge.pump(transport, (self.clock)())
+  }
+}
+
+///|
+/// Whether `value` is the JSON text of a boolean schema at `pointer`.
+fn TaskForms::is_bool_pointer(
+  self : TaskForms,
+  op_name : String,
+  pointer : String,
+) -> Bool {
+  guard self.contracts.get(op_name) is Some(contract) &&
+    contract.schema_at(pointer) is Some(Object(schema)) else {
+    return false
+  }
+  schema.get("type") is Some(String("boolean"))
+}
+
+///|
+pub impl @runtime_abi.FormPort for TaskForms with fn pointer_kind(
+  self,
+  op_name,
+  pointer,
+) {
+  match self.bridge.op_pointer_kind(op_name, pointer) {
+    1 => Readable
+    2 => WriteOnly
+    _ => Unknown
+  }
+}
+
+///|
+pub impl @runtime_abi.FormPort for TaskForms with fn open_form(
+  self,
+  op_name,
+  base_revision,
+  seed,
+) {
+  let h = self.bridge.open_form(op_name, base_revision, seed.stringify())
+  if h <= 0 {
+    return if h == 0 { @runtime_abi.ERR_INVALID_ARG } else { h }
+  }
+  let id = self.next_id
+  self.next_id = id + 1
+  self.slots[id] = { op_name, bridge_h: h, task_id: "", }
+  id
+}
+
+///|
+pub impl @runtime_abi.FormPort for TaskForms with fn close_form(self, form) {
+  guard self.slots.get(form) is Some(slot) else {
+    return @runtime_abi.ERR_STALE_HANDLE
+  }
+  self.slots.remove(form)
+  self.bridge.close_form(slot.bridge_h)
+}
+
+///|
+pub impl @runtime_abi.FormPort for TaskForms with fn read_field(
+  self,
+  form,
+  pointer,
+) {
+  self.bridge.read_field(self.bridge_h(form), pointer).unwrap_or("")
+}
+
+///|
+pub impl @runtime_abi.FormPort for TaskForms with fn write_field(
+  self,
+  form,
+  pointer,
+  value,
+) {
+  guard self.slots.get(form) is Some(slot) else { return }
+  if self.is_bool_pointer(slot.op_name, pointer) {
+    self.bridge.apply_bool_edit(slot.bridge_h, pointer, value == "true")
+    |> ignore
+  } else {
+    self.bridge.apply_text_edit(slot.bridge_h, pointer, value) |> ignore
+  }
+}
+
+///|
+pub impl @runtime_abi.FormPort for TaskForms with fn write_secret(
+  self,
+  form,
+  pointer,
+  value,
+) {
+  let h = self.bridge_h(form)
+  // The plaintext exists only inside this closure, on its way into the
+  // bridge's isolated secret store.
+  value.with_plaintext(text => {
+    self.bridge.apply_write_only_edit(h, pointer, text) |> ignore
+  })
+}
+
+///|
+pub impl @runtime_abi.FormPort for TaskForms with fn submit_form(self, form) {
+  self.bridge.submit_form(self.bridge_h(form), (self.clock)())
+}
+
+///|
+pub impl @runtime_abi.FormPort for TaskForms with fn resolve_conflict(
+  self,
+  form,
+  action_code,
+) {
+  self.bridge.resolve_conflict(self.bridge_h(form), action_code, (self.clock)())
+}
+
+///|
+pub impl @runtime_abi.FormPort for TaskForms with fn resolve_frozen(
+  self,
+  intent,
+  action_code,
+) {
+  self.bridge.resolve_frozen(intent, action_code, (self.clock)())
+}
+
+///|
+pub impl @runtime_abi.FormPort for TaskForms with fn status(self, form) {
+  guard self.bridge.form_status(self.bridge_h(form)) is Some(st) else {
+    return @runtime_abi.FormStatus::idle()
+  }
+  {
+    dirty: st.dirty,
+    in_flight: st.in_flight,
+    has_conflict: st.has_conflict,
+    // The bridge reports "none" as `0`; `runtime_abi` as a negative id.
+    frozen_intent: if st.has_frozen && st.frozen_intent_h > 0 {
+      st.frozen_intent_h
+    } else {
+      -1
+    },
+    frozen_key: st.frozen_key_masked,
+    field_errors: st.field_errors,
+    secret_has_value: st.secret_has_value,
+    reconcile_revision: st.reconcile_revision,
+    reconcile_error: st.reconcile_error,
+  }
+}

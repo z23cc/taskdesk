@@ -133,6 +133,28 @@ jobs:
         working-directory: taskdesk
         run: python3 scripts/verify_desktop_e2e.py
 
+      - name: Build QuickJS-NG for the TSX host
+        if: runner.os == 'macOS'
+        run: bash nativebit/js_runtime/quickjs/build.sh
+
+      - name: Check the TSX slice (bundle drift, three targets, size budgets)
+        if: runner.os == 'macOS'
+        working-directory: taskdesk/clients/tsx
+        run: |
+          bash build_tsx.sh --check
+          for target in native js wasm-gc; do
+            moon check --deny-warn --target "$target" ./shared
+          done
+          moon test --target native ./shared
+          moon check --deny-warn --target native ./macos
+          moon check --deny-warn --target wasm-gc ./web
+          bash build_release.sh
+
+      - name: Verify the TSX slice end to end (macOS host and Chrome)
+        if: runner.os == 'macOS'
+        working-directory: taskdesk
+        run: node clients/tsx/verify_b3_e2e.mjs --skip-build
+
       - name: Package and cold-smoke the macOS preview
         if: runner.os == 'macOS'
         working-directory: taskdesk

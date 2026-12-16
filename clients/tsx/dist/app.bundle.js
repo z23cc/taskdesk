@@ -1,0 +1,523 @@
+globalThis.__nbRowTemplatesJson = "{\n  \"version\": 1,\n  \"contract_version\": \"TaskDesk@0.1.0\",\n  \"templates\": [\n    {\n      \"id\": \"task_row\",\n      \"row_height_pt\": 44,\n      \"style_id\": 1,\n      \"selected_style_id\": 2,\n      \"on_click_action\": \"select_task\",\n      \"slots\": [\n        {\n          \"slot_id\": \"primary\",\n          \"field\": \"title\",\n          \"style_id\": 10,\n          \"kind\": \"text\",\n          \"fallback\": \"\"\n        },\n        {\n          \"slot_id\": \"meta\",\n          \"field\": \"status\",\n          \"style_id\": 11,\n          \"kind\": \"text\",\n          \"fallback\": \"\"\n        },\n        {\n          \"slot_id\": \"priority\",\n          \"field\": \"priority\",\n          \"style_id\": 12,\n          \"kind\": \"badge\",\n          \"prefix\": \"P\",\n          \"fallback\": \"\"\n        },\n        {\n          \"slot_id\": \"reviewBadge\",\n          \"field\": \"needs_review\",\n          \"style_id\": 13,\n          \"kind\": \"bool_badge\",\n          \"true_label\": \"REVIEW\",\n          \"false_label\": \"\"\n        }\n      ]\n    }\n  ]\n}\n";
+// ../../../../../../WorkSpace/z23cc/nativebit/tools/nb-tsx/runtime.ts
+class HostFailure {
+  code;
+  constructor(code) {
+    this.code = code;
+  }
+}
+var activeScope;
+var activeEffect;
+var activeHost;
+var phase;
+function check(status) {
+  if (!Number.isInteger(status) || status > 0)
+    throw new HostFailure(-3);
+  if (status < 0)
+    throw new HostFailure(status);
+}
+function handle(value) {
+  if (!Number.isInteger(value) || value > 2147483647 || value === 0)
+    throw new HostFailure(-3);
+  if (value < 0)
+    throw new HostFailure(value);
+  return value;
+}
+function code(error) {
+  return error instanceof HostFailure ? error.code : -3;
+}
+function current() {
+  if (!activeHost || !activeScope)
+    throw new HostFailure(-1);
+  return { host: activeHost, scope: activeScope };
+}
+function detach(effect) {
+  for (const subscribers of effect.subscriptions)
+    subscribers.delete(effect);
+  effect.subscriptions.clear();
+}
+function bind(scope, apply) {
+  const effect = {
+    subscriptions: new Set,
+    invalidate() {
+      scope.dirty.add(effect);
+    },
+    run() {
+      detach(effect);
+      const previous = activeEffect;
+      activeEffect = effect;
+      try {
+        apply();
+      } finally {
+        activeEffect = previous;
+      }
+    }
+  };
+  scope.effects.add(effect);
+  effect.run();
+  return effect;
+}
+function createSignal(initial) {
+  let value = initial;
+  const subscribers = new Set;
+  return [
+    () => {
+      if (activeEffect) {
+        subscribers.add(activeEffect);
+        activeEffect.subscriptions.add(subscribers);
+      }
+      return value;
+    },
+    (next) => {
+      if (Object.is(value, next))
+        return;
+      value = next;
+      for (const effect of subscribers)
+        effect.invalidate();
+    }
+  ];
+}
+function openForm(operation, baseRevision, seed) {
+  const { host, scope } = current();
+  if (phase !== "mount")
+    throw new HostFailure(-3);
+  const form = { operation, handle: handle(host.nb_rt_open_form(operation, baseRevision, JSON.stringify(seed))) };
+  scope.forms.add(form);
+  return form;
+}
+var conflictCodes = { reload: 1, rebase_keep: 2, cancel: 3 };
+var frozenCodes = { replay_same_key: 1, reconcile_read: 2, mark_reconciled: 3, abandon: 4 };
+var widgetCodes = { text: 1, enum: 2, stepper: 3, checkbox: 4 };
+function actionContext() {
+  if (phase !== "action")
+    throw new HostFailure(-2);
+  return current();
+}
+function submitForm(form) {
+  const { host, scope } = actionContext();
+  if (!scope.forms.has(form))
+    throw new HostFailure(-1);
+  check(host.nb_rt_submit_form(form.handle));
+}
+function resolveConflict(form, action) {
+  const { host, scope } = actionContext();
+  if (!scope.forms.has(form))
+    throw new HostFailure(-1);
+  check(host.nb_rt_resolve_conflict(form.handle, conflictCodes[action]));
+}
+function resolveFrozen(intent, action) {
+  check(actionContext().host.nb_rt_resolve_frozen(intent, frozenCodes[action]));
+}
+function jsx(tag, props, ...children) {
+  return { tag, props, children };
+}
+function read(value) {
+  return typeof value === "function" ? value() : value;
+}
+function valueBinding(scope, source, apply) {
+  if (typeof source !== "function") {
+    apply(source);
+    return;
+  }
+  let last;
+  let initialized = false;
+  bind(scope, () => {
+    const next = read(source);
+    if (!initialized || !Object.is(last, next)) {
+      apply(next);
+      initialized = true;
+      last = next;
+    }
+  });
+}
+function mountValue(scope, source, update) {
+  let initial;
+  let mounted = false;
+  valueBinding(scope, source, (value) => {
+    if (mounted)
+      update(value);
+    else
+      initial = value;
+  });
+  mounted = true;
+  return initial;
+}
+function implicitForm(scope) {
+  if (scope.forms.size !== 1)
+    throw new HostFailure(-3);
+  return scope.forms.values().next().value;
+}
+function readFormStatus(form) {
+  const { host, scope } = current();
+  if (!scope.forms.has(form))
+    throw new HostFailure(-1);
+  const parsed = JSON.parse(host.nb_rt_form_status_json(form.handle));
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+    throw new HostFailure(-3);
+  const raw = parsed;
+  if (typeof raw.error === "number")
+    check(raw.error);
+  const intent = raw.frozen_intent_h;
+  const errors = Array.isArray(raw.field_errors) ? raw.field_errors : [];
+  const fieldErrors = [];
+  for (const entry of errors) {
+    if (!entry || typeof entry !== "object")
+      continue;
+    const { pointer, code } = entry;
+    if (typeof pointer === "string" && /^(?:\/(?:[^~\/]|~[01])*)*$/u.test(pointer) && typeof code === "string" && /^[a-zA-Z0-9_.:-]{1,128}$/u.test(code)) {
+      fieldErrors.push({ pointer, code });
+    }
+  }
+  return {
+    dirty: raw.dirty === true,
+    in_flight: raw.in_flight === true,
+    has_conflict: raw.has_conflict === true,
+    has_frozen: raw.has_frozen === true,
+    frozen_intent_h: typeof intent === "number" && Number.isInteger(intent) && intent > 0 && intent <= 2147483647 ? intent : 0,
+    frozen_key_masked: typeof raw.frozen_key_masked === "string" ? raw.frozen_key_masked : "",
+    field_errors: fieldErrors,
+    secret_has_value: raw.secret_has_value === true
+  };
+}
+function shorthand(action) {
+  return () => {
+    const { scope } = actionContext();
+    switch (action) {
+      case "submit_edit":
+        submitForm(implicitForm(scope));
+        break;
+      case "conflict_reload":
+        resolveConflict(implicitForm(scope), "reload");
+        break;
+      case "conflict_keep":
+        resolveConflict(implicitForm(scope), "rebase_keep");
+        break;
+      case "conflict_cancel":
+        resolveConflict(implicitForm(scope), "cancel");
+        break;
+      case "replay_frozen":
+        resolveFrozen(readFormStatus(implicitForm(scope)).frozen_intent_h, "replay_same_key");
+        break;
+      case "reconcile_frozen":
+        resolveFrozen(readFormStatus(implicitForm(scope)).frozen_intent_h, "reconcile_read");
+        break;
+    }
+  };
+}
+function fieldForm(scope, props) {
+  if (typeof props.form === "object" && scope.forms.has(props.form))
+    return props.form;
+  if (typeof props.form !== "string" || !props.__nbOperation)
+    throw new HostFailure(-3);
+  const existing = scope.namedForms.get(props.form);
+  if (existing) {
+    if (existing.operation !== props.__nbOperation)
+      throw new HostFailure(-3);
+    return existing;
+  }
+  const form = openForm(props.__nbOperation, "", {});
+  scope.namedForms.set(props.form, form);
+  return form;
+}
+function show(scope, host, node, when, target) {
+  const visible = (value) => check(host.nb_rt_set_visible(node, Number(value)));
+  if (typeof when !== "string") {
+    valueBinding(scope, when, visible);
+    return;
+  }
+  let last;
+  scope.statusEffects.add(() => {
+    const form = typeof target === "string" ? scope.namedForms.get(target) : target;
+    if (target !== undefined && !form)
+      throw new HostFailure(-3);
+    let value = false;
+    for (const candidate of form ? [form] : scope.forms) {
+      if (readFormStatus(candidate)[when]) {
+        value = true;
+        break;
+      }
+    }
+    if (value !== last) {
+      visible(value);
+      last = value;
+    }
+  });
+}
+function keyPair(scope, key) {
+  if (key === undefined)
+    return [++scope.nextKey | 0, 0];
+  const text = String(key);
+  let lo = 2166136261;
+  let hi = 5381;
+  for (let i = 0;i < text.length; i++) {
+    lo = Math.imul(lo ^ text.charCodeAt(i), 16777619);
+    hi = Math.imul(hi, 33) ^ text.charCodeAt(i);
+  }
+  return [lo | 0, hi | 0 || 1];
+}
+function textChildren(child) {
+  if (child == null || typeof child === "boolean")
+    return "";
+  if (typeof child === "string" || typeof child === "number")
+    return String(child);
+  if (Array.isArray(child))
+    return child.map(textChildren).join("");
+  throw new HostFailure(-3);
+}
+function mountTree(child, root, parent, templates) {
+  const { host, scope } = current();
+  if (child == null || typeof child === "boolean")
+    return;
+  if (typeof child === "string" || typeof child === "number") {
+    const [lo, hi] = keyPair(scope, undefined);
+    handle(host.nb_rt_create_text(root, parent, lo, hi, String(child), 0));
+    return;
+  }
+  if (!("tag" in child)) {
+    for (const node of child)
+      mountTree(node, root, parent, templates);
+    return;
+  }
+  const { tag, props, children } = child;
+  const [lo, hi] = keyPair(scope, props.key);
+  switch (tag) {
+    case "VirtualList": {
+      const id = props.templateId ?? props.id;
+      const action = templates.get(id);
+      if (action)
+        scope.registerAction(action, props.onAction ?? (() => {}));
+      const list = handle(host.nb_rt_mount_vlist(root, parent, lo, hi, id, props.viewportHeight ?? props.rowHeight));
+      if (props.source !== undefined)
+        valueBinding(scope, props.source, (value) => {
+          if (typeof value === "number" || typeof value === "boolean") {
+            check(host.nb_rt_vlist_set_synthetic_count(list, typeof value === "number" ? value : value ? 1e5 : 0));
+          } else {
+            check(host.nb_rt_vlist_set_rows_json(list, JSON.stringify(value)));
+          }
+        });
+      if (props.selected !== undefined)
+        valueBinding(scope, props.selected, (key) => check(host.nb_rt_vlist_set_selected(list, key)));
+      return;
+    }
+    case "Field":
+      handle(host.nb_rt_bind_field(root, parent, fieldForm(scope, props).handle, props.pointer, widgetCodes[props.widget ?? "text"]));
+      return;
+    case "SecretField":
+      handle(host.nb_rt_bind_secret_field(root, parent, fieldForm(scope, props).handle, props.pointer));
+      return;
+    case "Text":
+    case "Button":
+    case "Show":
+    case "Box": {
+      let node;
+      const style = mountValue(scope, props.styleId ?? 0, (value) => check(host.nb_rt_set_style(node, value)));
+      if (tag === "Button") {
+        scope.registerAction(props.action, props.onAction ?? shorthand(props.action));
+      }
+      if (tag === "Text" || tag === "Button") {
+        const fallback = textChildren(children.length ? children : props.children);
+        const text = props.text ?? props.label ?? fallback;
+        const source = typeof text === "function" ? () => String(text()) : String(text);
+        const initial = mountValue(scope, source, (value) => check(host.nb_rt_set_text(node, value)));
+        node = handle(host.nb_rt_create_text(root, parent, lo, hi, initial, style));
+        if (tag === "Button")
+          handle(host.nb_rt_register_action(root, node, props.action));
+      } else {
+        node = handle(host.nb_rt_create_box(root, parent, lo, hi, style));
+        for (const nested of children)
+          mountTree(nested, root, node, templates);
+        if (tag === "Show")
+          show(scope, host, node, props.when, props.form);
+      }
+      return;
+    }
+    default:
+      throw new HostFailure(-3);
+  }
+}
+function clearScope(scope, host) {
+  for (const effect of scope.effects)
+    detach(effect);
+  scope.actions.clear();
+  scope.effects.clear();
+  scope.dirty.clear();
+  scope.statusEffects.clear();
+  scope.namedForms.clear();
+  let result = 0;
+  for (const form of scope.forms) {
+    try {
+      const status = host.nb_rt_close_form(form.handle);
+      if (status !== -1)
+        check(status);
+    } catch (error) {
+      result ||= code(error);
+    }
+  }
+  scope.forms.clear();
+  return result;
+}
+function createApp(component, manifestJson, hash) {
+  const manifest = JSON.parse(manifestJson);
+  const templates = new Map(manifest.templates.map((template) => [template.id, template.on_click_action]));
+  const scopes = new Map;
+  const actionScopes = new Map;
+  let host;
+  function run(scope, nextPhase, apply) {
+    if (!host)
+      return -1;
+    if (phase)
+      return -6;
+    phase = nextPhase;
+    activeScope = scope;
+    activeHost = host;
+    try {
+      apply();
+      return 0;
+    } catch (error) {
+      return code(error);
+    } finally {
+      activeScope = undefined;
+      activeHost = undefined;
+      phase = undefined;
+    }
+  }
+  function dispose(root) {
+    if (phase)
+      return -6;
+    const scope = scopes.get(root);
+    if (!scope || !host)
+      return 0;
+    scopes.delete(root);
+    for (const name of scope.actions.keys())
+      actionScopes.delete(name);
+    return clearScope(scope, host);
+  }
+  return {
+    load(nextHost, contractMetaJson) {
+      if (phase)
+        return -6;
+      if (host || !component || !nextHost)
+        return -3;
+      try {
+        const meta = JSON.parse(contractMetaJson);
+        if (meta.abi_version !== 1 || meta.contract_version !== manifest.contract_version || !["macos", "web", "headless"].includes(meta.platform) || typeof meta.contract_sha256 !== "string" || hash && meta.contract_sha256 && hash !== meta.contract_sha256)
+          return -5;
+      } catch {
+        return -5;
+      }
+      host = nextHost;
+      return 0;
+    },
+    mount(root, parent) {
+      const setup = component;
+      if (!host || !setup)
+        return -1;
+      if (phase)
+        return -6;
+      if (scopes.has(root) || root <= 0 || parent <= 0)
+        return -3;
+      const scope = {
+        actions: new Map,
+        forms: new Set,
+        namedForms: new Map,
+        effects: new Set,
+        dirty: new Set,
+        statusEffects: new Set,
+        nextKey: 0,
+        registerAction(name, action) {
+          if (actionScopes.has(name))
+            throw new HostFailure(-3);
+          scope.actions.set(name, action);
+        }
+      };
+      const result = run(scope, "mount", () => {
+        mountTree(setup(), root, parent, templates);
+        for (const update of scope.statusEffects)
+          update();
+      });
+      if (result === 0) {
+        scopes.set(root, scope);
+        for (const name of scope.actions.keys())
+          actionScopes.set(name, scope);
+      } else
+        clearScope(scope, host);
+      return result;
+    },
+    dispatch(actionName, payload, generation) {
+      if (phase)
+        return -6;
+      const scope = actionScopes.get(actionName);
+      const action = scope?.actions.get(actionName);
+      return scope && action ? run(scope, "action", () => action(actionName, payload, generation)) : -1;
+    },
+    flush() {
+      if (phase)
+        return -6;
+      for (const scope of scopes.values()) {
+        const result = run(scope, "flush", () => {
+          const drainDirty = () => {
+            let pass = 0;
+            while (scope.dirty.size > 0) {
+              if (++pass > 64)
+                throw new Error("flush cascade exceeded 64 passes");
+              for (const effect of [...scope.dirty]) {
+                scope.dirty.delete(effect);
+                try {
+                  effect.run();
+                } catch (error) {
+                  scope.dirty.add(effect);
+                  throw error;
+                }
+              }
+            }
+          };
+          drainDirty();
+          for (const update of scope.statusEffects)
+            update();
+          drainDirty();
+        });
+        if (result)
+          return result;
+      }
+      return 0;
+    },
+    drain(_budgetMs) {
+      return phase ? -6 : 0;
+    },
+    dispose,
+    close() {
+      if (phase)
+        return -6;
+      let result = 0;
+      for (const root of scopes.keys()) {
+        const status = dispose(root);
+        result ||= status;
+      }
+      host = undefined;
+      component = undefined;
+      templates.clear();
+      return result;
+    }
+  };
+}
+
+// src/TaskDeskSlice.tsx
+function TaskDeskSlice() {
+  const [selectedId, setSelectedId] = createSignal("");
+  const [stress, setStress] = createSignal(false);
+  const edit = openForm("tasks_update", "", {});
+  return jsx("Box", { ["layout"]: "row-split", ["styleId"]: 20 }, jsx("Box", { ["layout"]: "list-pane", ["styleId"]: 21 }, jsx("Button", { ["action"]: "toggle_stress", ["styleId"]: 22, ["label"]: () => stress() ? "Live tasks" : "100k stress", ["onAction"]: () => setStress(!stress()) }), jsx("VirtualList", { ["id"]: "task_list", ["templateId"]: "task_row", ["rowHeight"]: 44, ["viewportHeight"]: 440, ["styleId"]: 1, ["selectedStyleId"]: 2, ["source"]: stress, ["selected"]: selectedId, ["onAction"]: (action, rowKey) => {
+    if (action === "select_task")
+      setSelectedId(rowKey);
+  } })), jsx("Box", { ["layout"]: "detail-pane", ["styleId"]: 23 }, jsx("Text", { ["styleId"]: 24, ["text"]: () => selectedId() === "" ? "Select a task" : selectedId() }), jsx("Text", { ["styleId"]: 25, ["text"]: "Title" }), jsx("Field", { ["form"]: edit, ["pointer"]: "/title", ["widget"]: "text" }), jsx("Text", { ["styleId"]: 25, ["text"]: "Status" }), jsx("Field", { ["form"]: edit, ["pointer"]: "/status", ["widget"]: "enum" }), jsx("Text", { ["styleId"]: 25, ["text"]: "Priority" }), jsx("Field", { ["form"]: edit, ["pointer"]: "/priority", ["widget"]: "stepper" }), jsx("Text", { ["styleId"]: 25, ["text"]: "Needs review" }), jsx("Field", { ["form"]: edit, ["pointer"]: "/needs_review", ["widget"]: "checkbox" }), jsx("Text", { ["styleId"]: 25, ["text"]: "Audit note" }), jsx("SecretField", { ["form"]: edit, ["pointer"]: "/audit_note" }), jsx("Button", { ["action"]: "submit_edit", ["styleId"]: 22, ["label"]: "Save Task" }), jsx("Show", { ["when"]: "has_conflict", ["form"]: edit }, jsx("Text", { ["styleId"]: 26, ["text"]: "The task changed on the server." }), jsx("Button", { ["action"]: "conflict_reload", ["styleId"]: 22, ["label"]: "Reload Server" }), jsx("Button", { ["action"]: "conflict_keep", ["styleId"]: 22, ["label"]: "Rebase & Keep Mine" })), jsx("Show", { ["when"]: "has_frozen", ["form"]: edit }, jsx("Text", { ["styleId"]: 26, ["text"]: "The last save has an unknown outcome." }), jsx("Button", { ["action"]: "replay_frozen", ["styleId"]: 22, ["label"]: "Replay Same Key" }), jsx("Button", { ["action"]: "reconcile_frozen", ["styleId"]: 22, ["label"]: "Reconcile Read" }), jsx("Button", { ["action"]: "mark_reconciled", ["styleId"]: 22, ["label"]: "Mark Reconciled", ["onAction"]: () => resolveFrozen(readFormStatus(edit).frozen_intent_h, "mark_reconciled") }), jsx("Button", { ["action"]: "abandon_frozen", ["styleId"]: 22, ["label"]: "Abandon", ["onAction"]: () => resolveFrozen(readFormStatus(edit).frozen_intent_h, "abandon") }))));
+}
+
+// nbtsx:nbtsx:entry
+var lifecycle = createApp(TaskDeskSlice, globalThis.__nbRowTemplatesJson, "dbfe827d95518acc90a76fe2ad09885841c53b94a42f747f2b321e5e9057b752");
+if (typeof TaskDeskSlice !== "function")
+  throw new TypeError("nb-tsx entry must export a component function");
+globalThis.__nbApp = lifecycle;
+var nbtsx_entry_default = lifecycle;
+export {
+  nbtsx_entry_default as default
+};

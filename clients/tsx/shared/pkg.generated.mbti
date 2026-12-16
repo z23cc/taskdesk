@@ -1,0 +1,104 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "z23cc/taskdesk_tsx/shared"
+
+import {
+  "moonbitlang/core/debug",
+  "moonbitlang/core/json",
+  "z23cc/nativebit/runtime_abi",
+  "z23cc/nativebit/signal",
+  "z23cc/op_binding/runtime_bridge",
+  "z23cc/op_binding/transport",
+}
+
+// Values
+pub const CONTRACT_REV : String = "taskdesk-tsx-1"
+
+pub const CONTRACT_SHA256 : String = "dbfe827d95518acc90a76fe2ad09885841c53b94a42f747f2b321e5e9057b752"
+
+pub const CONTRACT_VERSION : String = "TaskDesk@0.1.0"
+
+pub const EDIT_OP : String = "tasks_update"
+
+pub const STYLE_BANNER : Int32 = 27
+
+pub const STYLE_ROW : Int32 = 1
+
+pub const STYLE_ROW_SELECTED : Int32 = 2
+
+pub fn edit_seed(TaskRow) -> String
+
+pub fn parse_task_list(@json.Json) -> Array[TaskRow]
+
+pub fn register_styles(@runtime_abi.RuntimeHost) -> Unit
+
+pub fn register_taskdesk_ops(@runtime_bridge.RuntimeBridge) -> Int32
+
+pub fn rows_json(Array[TaskRow]) -> String
+
+pub fn write_only_fields() -> Array[String]
+
+// Errors
+
+// Types and methods
+pub struct SliceController {
+  // private fields
+}
+pub fn SliceController::active(Self) -> Bool
+pub fn SliceController::attach_list(Self, Int32) -> Unit
+pub fn SliceController::banner(Self) -> String
+pub fn SliceController::change_events(Self) -> Int32
+pub fn SliceController::edit_form(Self) -> Int32
+pub fn SliceController::feed(Self) -> TaskListFeed
+pub fn SliceController::forms(Self) -> TaskForms
+pub fn SliceController::host(Self) -> @runtime_abi.RuntimeHost
+pub fn SliceController::list_handle(Self) -> Int32
+pub fn SliceController::locate_list(Self) -> Int32
+pub fn SliceController::new(@runtime_abi.RuntimeHost, TaskForms, TaskListFeed) -> Self
+pub fn SliceController::on_change_event(Self, String) -> Unit
+pub fn SliceController::on_link(Self, String) -> Unit
+pub fn SliceController::on_mounted(Self) -> Unit
+pub fn SliceController::on_selected(Self, String) -> Unit
+pub fn SliceController::on_stress(Self, Bool) -> Unit
+pub fn SliceController::selected(Self) -> String
+pub fn SliceController::state_json(Self) -> String
+pub fn SliceController::stress(Self) -> Bool
+pub fn SliceController::tick(Self, &@transport.HttpTransport, &@transport.HttpTransport, UInt64) -> Bool
+
+pub struct TaskForms {
+  // private fields
+}
+pub fn TaskForms::bridge(Self) -> @runtime_bridge.RuntimeBridge
+pub fn TaskForms::new(@runtime_bridge.RuntimeBridge, clock~ : () -> UInt64) -> Self
+pub fn TaskForms::open_slots(Self, String) -> Array[Int32]
+pub fn TaskForms::persistable_snapshot(Self, Int32) -> @json.Json?
+pub fn TaskForms::pump(Self, &@transport.HttpTransport, budget? : Int32) -> Unit
+pub fn TaskForms::retarget(Self, Int32, TaskRow) -> Bool
+pub fn TaskForms::task_of(Self, Int32) -> String
+pub impl @runtime_abi.FormPort for TaskForms
+
+pub struct TaskListFeed {
+  // private fields
+}
+pub fn TaskListFeed::active(Self) -> Bool
+pub fn TaskListFeed::find(Self, String) -> TaskRow?
+pub fn TaskListFeed::last_error(Self) -> String
+pub fn TaskListFeed::loads(Self) -> Int32
+pub fn TaskListFeed::new(credentials~ : @transport.Credentials) -> Self
+pub fn TaskListFeed::pump(Self, &@transport.HttpTransport, UInt64) -> Bool
+pub fn TaskListFeed::request(Self) -> Unit
+pub fn TaskListFeed::rows(Self) -> Array[TaskRow]
+
+#derive(Eq, @debug.Debug)
+pub(all) struct TaskRow {
+  id : String
+  title : String
+  status : String
+  priority : Int32
+  needs_review : Bool
+  revision : Int32
+  updated_by : String
+}
+
+// Type aliases
+
+// Traits

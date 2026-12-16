@@ -1,0 +1,20 @@
+{
+  "compilerOptions": {
+    "strict": true,
+    "exactOptionalPropertyTypes": true,
+    "noEmit": true,
+    "types": [],
+    "lib": ["ES2023"],
+    "target": "ES2023",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
+    "jsx": "react-jsx",
+    "jsxImportSource": "@nativebit/tsx"
+  },
+  "files": [
+    "TaskDeskSlice.tsx",
+    "contract.d.ts",
+    "../../../../nativebit/tools/nb-tsx/runtime.d.ts"
+  ]
+}

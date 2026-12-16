@@ -1,0 +1,20 @@
+import {
+  "z23cc/nativebit/element",
+  "z23cc/nativebit/engine",
+  "z23cc/nativebit/runtime_abi",
+  "z23cc/nativebit/platform/web_signal",
+  "z23cc/nativebit/signal",
+  "z23cc/op_binding/runtime_bridge",
+  "z23cc/op_binding/transport/web" @ob_web,
+  "z23cc/op_binding/headless",
+  "z23cc/op_binding/transport",
+  "z23cc/taskdesk_tsx/shared",
+}
+
+supported_targets = "wasm-gc"
+
+pkgtype(kind: "foreign_library")
+
+options(
+  link: { "wasm-gc": { "use-js-builtin-string": true } },
+)

@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TaskDesk · TSX</title>
+  <style>
+    html, body { margin: 0; height: 100%; background: #f6f7f9; }
+    #stage { position: relative; width: 1120px; height: 720px; }
+    #surface { position: absolute; inset: 0; width: 1120px; height: 720px; outline: none; }
+    /* The AX mirror sits exactly over the canvas, invisible to sight only. */
+    #mirror { position: absolute; inset: 0; opacity: 0; pointer-events: none; overflow: hidden; }
+  </style>
+</head>
+<body>
+  <div id="stage">
+    <canvas id="surface" tabindex="0"></canvas>
+    <div id="mirror"></div>
+  </div>
+  <script type="module" src="/app.mjs"></script>
+</body>
+</html>

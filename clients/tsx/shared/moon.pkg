@@ -1,0 +1,19 @@
+// The platform-neutral half of the TaskDesk TSX slice: the five contract
+// operations behind `op_binding/runtime_bridge`, adapted to
+// `nativebit/runtime_abi::FormPort`, the `tasks_list` feed of the
+// `VirtualList`, and the controller both hosts drive. No FFI, no JS engine.
+import {
+  "z23cc/nativebit" @nb,
+  "z23cc/nativebit/engine",
+  "z23cc/nativebit/runtime_abi",
+  "z23cc/op_binding/headless",
+  "z23cc/op_binding/runtime_bridge",
+  "z23cc/op_binding/transport",
+  "z23cc/taskdesk_api_spec" @td_spec,
+}
+
+supported_targets = "-all+native+js+wasm-gc"
+
+import {
+  "z23cc/nativebit/signal",
+} for "wbtest"

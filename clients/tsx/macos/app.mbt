@@ -1,0 +1,261 @@
+// TaskDesk TSX · macOS host.
+//
+//   taskdesk_tsx.exe --url http://127.0.0.1:8787 --token human-alice \
+//     --bundle dist/app.bundle.js [--db taskdesk.db --server-bin server.exe]
+//   taskdesk_tsx.exe --verify-live <base_url> --token <tok> --db <path> \
+//     --server-bin <bin> --bundle <app.bundle.js>
+
+///|
+struct Args {
+  url : String
+  token : String
+  bundle : String
+  db : String
+  server_bin : String
+  verify : Bool
+}
+
+///|
+fn parse_args(argv : Array[String]) -> Args {
+  let mut url = "http://127.0.0.1:8787"
+  let mut token = "human-alice"
+  let mut bundle = "dist/app.bundle.js"
+  let mut db = ""
+  let mut server_bin = ""
+  let mut verify = false
+  let mut i = 1
+  while i < argv.length() {
+    let value = if i + 1 < argv.length() { Some(argv[i + 1]) } else { None }
+    match (argv[i], value) {
+      ("--url", Some(v)) => {
+        url = v
+        i += 1
+      }
+      ("--verify-live", Some(v)) => {
+        url = v
+        verify = true
+        i += 1
+      }
+      ("--token", Some(v)) => {
+        token = v
+        i += 1
+      }
+      ("--bundle", Some(v)) => {
+        bundle = v
+        i += 1
+      }
+      ("--db", Some(v)) => {
+        db = v
+        i += 1
+      }
+      ("--server-bin", Some(v)) => {
+        server_bin = v
+        i += 1
+      }
+      _ => ()
+    }
+    i += 1
+  }
+  while url.has_suffix("/") {
+    url = url.exact_view(start=0, end=url.length() - 1).to_owned()
+  }
+  { url, token, bundle, db, server_bin, verify, }
+}
+
+///|
+fn now_ms() -> UInt64 {
+  @mac.host_now_ns() / 1_000_000UL
+}
+
+///|
+/// One running slice: the host, the bundle, the controller and the network.
+struct App {
+  host : @runtime_abi.RuntimeHost
+  qjs : @quickjs.QuickJsBundle
+  bundle : ObservedBundle
+  ctl : @shared.SliceController
+  bridge_pool : @ob_macos.ClientPool
+  list_pool : @ob_macos.ClientPool
+  sse : SseLink
+  mut attached : Bool
+}
+
+///|
+fn App::new(
+  args : Args,
+  width~ : Float = 1120.0,
+  height~ : Float = 720.0,
+) -> App raise {
+  let driver = @signal.SceneDriver::new(
+    @signal.Graph::new(),
+    viewport_w=width,
+    viewport_h=height,
+  )
+  let credentials = @transport.Credentials::bearer(args.token)
+  let bridge = @runtime_bridge.RuntimeBridge::new(
+    identity=@headless.IntentScope::new(
+      service_origin=args.url,
+      tenant="local",
+      subject=args.token,
+    ),
+    // Unique per process, so a later run never reuses a key the server already
+    // bound to other arguments.
+    keys=@headless.KeyMint::new(
+      @headless.SequenceKeySource::new(prefix="tsx-mac-\{@mac.host_now_ns()}"),
+    ),
+    credentials~,
+  )
+  let rc = @shared.register_taskdesk_ops(bridge)
+  if rc != 0 {
+    fail("registering the TaskDesk operations failed (\{rc})")
+  }
+  let forms = @shared.TaskForms::new(bridge, clock=now_ms)
+  let host = @runtime_abi.RuntimeHost::new(
+    driver,
+    @runtime_abi.HostConfig::new(
+      contract_version=@shared.CONTRACT_VERSION,
+      contract_sha256=@shared.CONTRACT_SHA256,
+      platform="macos",
+      write_only_fields=@shared.write_only_fields(),
+    ),
+    forms~,
+  )
+  @shared.register_styles(host)
+  let ctl = @shared.SliceController::new(
+    host,
+    forms,
+    @shared.TaskListFeed::new(credentials~),
+  )
+  let qjs = @quickjs.QuickJsBundle::from_file(host, args.bundle)
+  let bundle = ObservedBundle::new(qjs)
+  bundle.ctl = Some(ctl)
+  let loaded = host.load(bundle, qjs.row_templates_json())
+  if loaded != 0 {
+    fail("loading \{args.bundle} failed (\{loaded})")
+  }
+  {
+    host,
+    qjs,
+    bundle,
+    ctl,
+    bridge_pool: @ob_macos.ClientPool::new(base_url=args.url),
+    list_pool: @ob_macos.ClientPool::new(base_url=args.url),
+    sse: SseLink::new(args.url, args.token),
+    attached: false,
+  }
+}
+
+///|
+/// The network side of one loop turn: the live link, then the bridge and the
+/// list read. Returns `true` when the scene may have changed.
+fn App::tick(self : App) -> Bool {
+  let now = now_ms()
+  self.sse.tick(self.ctl, now)
+  self.ctl.tick(self.bridge_pool, self.list_pool, now)
+}
+
+///|
+/// Run after every step: the first one mounts the bundle, which is when the
+/// controller finds the list and adds the banner.
+fn App::after_step(self : App) -> Unit {
+  if !self.attached && self.host.state() is Mounted {
+    self.attached = true
+    self.ctl.locate_list() |> ignore
+    self.ctl.on_mounted()
+  }
+}
+
+///|
+/// Whether the loop must keep polling the network instead of idling.
+fn App::busy(self : App) -> Bool {
+  self.ctl.active() ||
+  self.bridge_pool.active() ||
+  self.list_pool.active() ||
+  self.sse.wants_tick()
+}
+
+///|
+fn App::dispose(self : App) -> Unit {
+  self.host.close() |> ignore
+  self.sse.dispose()
+  self.bridge_pool.dispose()
+  self.list_pool.dispose()
+}
+
+///|
+/// The windowed app: one native window around `SignalMacHost`.
+fn run_gui(args : Args) -> Unit raise {
+  let ctx = @mac.AppContext::new()
+  defer ctx.destroy()
+  @element.check_nbax_v5(ctx.shell_caps())
+  let win = @mac.NativeWindow::new(
+    ctx,
+    @utf8.encode("TaskDesk TSX · \{args.url}"),
+    1120,
+    720,
+  )
+  defer win.destroy()
+  let shaper = @mac.MacosTextShaper::for_window(ctx, win)
+  win.show()
+  let (w_px, h_px, s) = win.metrics()
+  let (w, h, scale) = if w_px > 0 && h_px > 0 && s > 0.0 {
+    (Float::from_int(w_px) / s, Float::from_int(h_px) / s, s)
+  } else {
+    (1120.0, 720.0, 1.0)
+  }
+  let app = App::new(args, width=w, height=h)
+  defer app.dispose()
+  let mac = @mac.SignalMacHost::new(
+    app.host,
+    win,
+    width_pt=w,
+    height_pt=h,
+    scale~,
+  )
+  defer {
+    let token = mac.quit_token()
+    if token != 0UL {
+      ctx.cancel_quit(token) |> ignore
+    }
+  }
+  mac.step(shaper) |> ignore
+  app.after_step()
+  while !mac.exit_requested() {
+    // Change events arrive on a background stream, not as window input, so a
+    // busy link caps the wait the way the Elm desktop's source does.
+    let wait = if app.busy() { mac.wait_ms().min(16) } else { mac.wait_ms() }
+    let batch = ctx.poll_dispatch(wait_ms=wait)
+    ctx.ack_barrier(mac.process(batch))
+    if mac.exit_requested() {
+      break
+    }
+    // Input is drained (and its field edits forwarded) before the tick's
+    // form sync, which wipes secret buffers the backend does not hold yet.
+    mac.step(shaper) |> ignore
+    app.after_step()
+    app.tick() |> ignore
+    mac.step(shaper) |> ignore
+  }
+}
+
+///|
+fn main {
+  let args = parse_args(@env.args())
+  if args.verify {
+    let ok = run_verify(args) catch {
+      error => {
+        println("B3_FAIL \{error}")
+        false
+      }
+    }
+    @mac.host_flush_stdout()
+    @env.exit(if ok { 0 } else { 1 })
+    return
+  }
+  run_gui(args) catch {
+    error => {
+      println("TaskDesk TSX exited with an error: \{error}")
+      @env.exit(1)
+    }
+  }
+}

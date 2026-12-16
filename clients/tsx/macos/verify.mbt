@@ -1,0 +1,922 @@
+// `--verify-live`: the live acceptance run of the real binary.
+//
+// Everything a user would touch goes through `SignalMacHost::process` as the
+// window would deliver it: pointer and wheel events, IME key interpretations,
+// and assistive-technology actions (`SetValue`, `Press`). Only the window
+// itself is a recorder, so the run needs no display. The run prints one
+// `B3_*` marker line per milestone; `verify_b3_e2e.mjs` reacts to them (an
+// external MCP write, a server restart) and checks the database.
+
+///|
+const FLAG_INVALID : UInt32 = 0x800
+
+///|
+/// The window side of a headless run: every frame is accepted, and what the
+/// host hands the window is kept for the checks.
+struct RecorderWindow {
+  mut discards : Int32
+  mut ax_bytes : FixedArray[Byte]?
+  mut ax_packets : Int32
+  mut ime_text : String
+  mut ime_marked_len : Int32
+}
+
+///|
+impl @mac.SignalWindowPort for RecorderWindow with fn submit(_, _) {
+  Accepted
+}
+
+///|
+impl @mac.SignalWindowPort for RecorderWindow with fn sync_ime_model(
+  self,
+  _active,
+  _session,
+  _seq,
+  text,
+  _sel_start,
+  _sel_len,
+  _marked_start,
+  marked_len,
+) {
+  self.ime_text = text
+  self.ime_marked_len = marked_len
+}
+
+///|
+impl @mac.SignalWindowPort for RecorderWindow with fn sync_ime_geometry(
+  _,
+  _,
+  _,
+  _,
+) {
+  ()
+}
+
+///|
+impl @mac.SignalWindowPort for RecorderWindow with fn discard_ime(self, _) {
+  self.discards = self.discards + 1
+}
+
+///|
+impl @mac.SignalWindowPort for RecorderWindow with fn write_clipboard(_, _) {
+  ()
+}
+
+///|
+impl @mac.SignalWindowPort for RecorderWindow with fn read_clipboard(_) {
+  ""
+}
+
+///|
+impl @mac.SignalWindowPort for RecorderWindow with fn ax_active(_) {
+  true
+}
+
+///|
+impl @mac.SignalWindowPort for RecorderWindow with fn ax_expire(_, _) {
+  false
+}
+
+///|
+impl @mac.SignalWindowPort for RecorderWindow with fn publish_ax(self, bytes, _) {
+  self.ax_bytes = Some(bytes)
+  self.ax_packets = self.ax_packets + 1
+  true
+}
+
+///|
+impl @mac.SignalWindowPort for RecorderWindow with fn now_ns(_) {
+  @mac.host_now_ns()
+}
+
+///|
+struct Rig {
+  args : Args
+  app : App
+  mac : @mac.SignalMacHost
+  win : RecorderWindow
+  shaper : @engine.DeterministicMetricsShaper
+  admin : @ob_macos.ClientPool
+  mut admin_ticket : Int32
+  nonce : String
+}
+
+///|
+fn say(tag : String, body : Json) -> Unit {
+  println("\{tag} \{body.stringify()}")
+  @mac.host_flush_stdout()
+}
+
+///|
+fn Rig::step(self : Rig) -> Unit {
+  // The same order as the GUI loop: drain input, then tick, then present.
+  self.mac.step(self.shaper) |> ignore
+  self.app.after_step()
+  self.app.tick() |> ignore
+  self.mac.step(self.shaper) |> ignore
+}
+
+///|
+/// Steps until `ready` holds, or fails after `timeout_ms`.
+fn Rig::wait(
+  self : Rig,
+  label : String,
+  timeout_ms : UInt64,
+  ready : () -> Bool raise,
+) -> Unit raise {
+  let deadline = now_ms() + timeout_ms
+  while !ready() {
+    if now_ms() > deadline {
+      fail("timed out waiting for \{label}: \{self.app.ctl.state_json()}")
+    }
+    self.step()
+  }
+}
+
+///|
+fn Rig::send(self : Rig, events : Array[@engine.HostEvent]) -> Unit {
+  self.mac.process({ items: [Events(1U, events)], max_barrier_serial: 0UL, })
+  |> ignore
+}
+
+///|
+fn Rig::ax(self : Rig, action : @element.AxAction) -> Unit {
+  self.mac.process({ items: [AxAction(1U, action)], max_barrier_serial: 0UL, })
+  |> ignore
+}
+
+///|
+fn Rig::nodes(self : Rig) -> Array[@engine.AxSceneNode] {
+  self.app.host.driver().scene().collect_ax_scene_nodes()
+}
+
+///|
+fn Rig::find_text(self : Rig, text : String) -> @engine.AxSceneNode? {
+  self.nodes().iter().find_first(n => n.kind is Text && n.text == text)
+}
+
+///|
+fn Rig::list_node(self : Rig) -> @engine.AxSceneNode raise {
+  match
+    self
+    .nodes()
+    .iter()
+    .find_first(n => (n.control_flags & @engine.ctrl_virtual_list) != 0U) {
+    Some(n) => n
+    None => fail("no virtual list in the scene")
+  }
+}
+
+///|
+/// The first input after the label `label` in tree order: the managed widget
+/// `TaskDeskSlice.tsx` puts right after it.
+fn Rig::field_after(self : Rig, label : String) -> @engine.AxSceneNode raise {
+  let nodes = self.nodes()
+  let mut seen = false
+  for n in nodes {
+    if seen &&
+      (n.control_flags & (@engine.ctrl_text_input | @engine.ctrl_focusable)) !=
+      0U {
+      return n
+    }
+    if n.kind is Text && n.text == label {
+      seen = true
+    }
+  }
+  fail("no field after the label \{label}")
+}
+
+///|
+fn packed(n : @engine.AxSceneNode) -> UInt64 {
+  (n.id.gen.to_uint64() << 32) | n.id.idx.reinterpret_as_uint().to_uint64()
+}
+
+///|
+fn Rig::click_at(self : Rig, x : Float, y : Float) -> Unit {
+  let ts = @mac.host_now_ns()
+  self.send([
+    Pointer(1U, ts, 0U, Down, Primary, 0U, x, y),
+    Pointer(1U, ts, 0U, Up, Primary, 0U, x, y),
+  ])
+}
+
+///|
+fn Rig::click(self : Rig, n : @engine.AxSceneNode) -> Unit {
+  let r = n.presented_rect
+  self.click_at(r.x + r.w / 2.0, r.y + r.h / 2.0)
+}
+
+///|
+/// Clicks the visible button labelled `label`, waiting for it to show.
+fn Rig::press(self : Rig, label : String) -> Unit raise {
+  self.wait("the \{label} button", 10_000UL, () => {
+    self.find_text(label) is Some(n) && n.presented_rect.h > 0.0
+  })
+  self.click(self.find_text(label).unwrap())
+  self.step()
+}
+
+///|
+fn Rig::scroll(self : Rig, list : @engine.AxSceneNode, dy : Float) -> Unit {
+  let r = list.presented_rect
+  self.send([
+    Scroll(
+      1U,
+      @mac.host_now_ns(),
+      None,
+      None,
+      false,
+      0U,
+      r.x + r.w / 2.0,
+      r.y + r.h / 2.0,
+      0.0,
+      dy,
+    ),
+  ])
+}
+
+///|
+fn Rig::scroll_y(self : Rig, list : @engine.AxSceneNode) -> Double {
+  match self.app.host.driver().scene().scroll_offset_d(list.id) {
+    Some((_, y)) => y
+    None => 0.0
+  }
+}
+
+///|
+fn Rig::edit_form(self : Rig) -> Int32 {
+  self.app.ctl.edit_form()
+}
+
+///|
+fn Rig::status(self : Rig) -> @runtime_abi.FormStatus {
+  @runtime_abi.FormPort::status(self.app.ctl.forms(), self.edit_form())
+}
+
+///|
+fn Rig::field(self : Rig, pointer : String) -> String {
+  @runtime_abi.FormPort::read_field(
+    self.app.ctl.forms(),
+    self.edit_form(),
+    pointer,
+  )
+}
+
+///|
+fn Rig::row(self : Rig, title_prefix : String) -> @shared.TaskRow raise {
+  for row in self.app.ctl.feed().rows() {
+    if row.title.has_prefix(title_prefix) {
+      return row
+    }
+  }
+  fail("no task titled \{title_prefix}*")
+}
+
+///|
+fn Rig::row_by_id(self : Rig, id : String) -> @shared.TaskRow? {
+  self.app.ctl.feed().find(id)
+}
+
+///|
+/// Clicks the list row of `id` the way a user would, then waits for the edit
+/// form to be retargeted to it.
+fn Rig::select(self : Rig, id : String) -> Unit raise {
+  let list = self.list_node()
+  // Back to the top first: the list may still sit where stress mode left it.
+  for _ in 0..<8 {
+    self.scroll(list, -100000.0)
+    self.step()
+  }
+  let rows = self.app.ctl.feed().rows()
+  guard rows.search_by(r => r.id == id) is Some(index) else {
+    fail("task \{id} is not in the list")
+  }
+  let list = self.list_node()
+  let y = list.presented_rect.y +
+    Float::from_double(index.to_double() * 44.0 + 22.0 - self.scroll_y(list))
+  self.click_at(list.presented_rect.x + 40.0, y)
+  self.wait("the form to edit \{id}", 10_000UL, () => {
+    self.app.ctl.forms().task_of(self.edit_form()) == id
+  })
+}
+
+///|
+fn Rig::set_value(
+  self : Rig,
+  field : @engine.AxSceneNode,
+  value : String,
+) -> Unit {
+  self.ax(SetValue(packed(field), value))
+  self.step()
+}
+
+///|
+fn Rig::admin_call(
+  self : Rig,
+  verb : @spec.HttpMethod,
+  path : String,
+) -> Int32 raise {
+  self.admin_ticket += 1
+  let job = (self.admin_ticket, @transport.OpHttpRequest::new(verb~, path~))
+  let deadline = now_ms() + 15_000UL
+  while now_ms() < deadline {
+    self.step()
+    match @transport.HttpTransport::poll(self.admin, [job]) {
+      Some((_, Ok(reply))) => return reply.status
+      Some((_, Err(_))) => return 0
+      None => ()
+    }
+  }
+  fail("admin call \{path} did not complete")
+}
+
+///|
+/// What script, the AX tree and the scene can see of `secret`: nothing.
+fn Rig::assert_secret_hidden(self : Rig, secret : String) -> Json raise {
+  let form = self.edit_form()
+  let state = self.app.ctl.state_json()
+  let snapshot = match self.app.ctl.forms().persistable_snapshot(form) {
+    Some(json) => json.stringify()
+    None => ""
+  }
+  let ax = match self.win.ax_bytes {
+    Some(bytes) => {
+      let sb = StringBuilder()
+      let mut i = 32
+      while i + 1 < bytes.length() {
+        sb.write_char(
+          Int32::unsafe_to_char(
+            bytes[i].to_int() | (bytes[i + 1].to_int() << 8),
+          ),
+        )
+        i += 2
+      }
+      sb.to_string()
+    }
+    None => ""
+  }
+  let scene = self.nodes().map(n => n.text).join("\n")
+  for
+    entry in [
+      ("state", state),
+      ("snapshot", snapshot),
+      ("ax", ax),
+      ("scene", scene),
+    ] {
+    if entry.1.contains(secret) {
+      fail("the audit note leaked into the \{entry.0}")
+    }
+  }
+  if !self.status().secret_has_value {
+    fail("the audit note never reached the bridge")
+  }
+  {
+    "state": Json::boolean(false),
+    "snapshot": Json::boolean(false),
+    "ax": Json::boolean(false),
+    "scene": Json::boolean(false),
+    "secret_has_value": Json::boolean(true),
+  }
+}
+
+///|
+/// Asks the harness for an external MCP write and waits for the change
+/// stream to carry it into the list. Returns the milliseconds that took.
+fn Rig::external_write(self : Rig, id : String, title : String) -> UInt64 raise {
+  say("B3_MCP", { "task": Json::string(id), "title": Json::string(title) })
+  let started = now_ms()
+  let events = self.app.ctl.change_events()
+  self.wait("the MCP write to reach the list", 15_000UL, () => {
+    self.row_by_id(id) is Some(row) && row.title == title
+  })
+  let elapsed = now_ms() - started
+  say("B3_MCP_SEEN", {
+    "task": Json::string(id),
+    "change_events": Json::number(
+      (self.app.ctl.change_events() - events).to_double(),
+    ),
+  })
+  elapsed
+}
+
+// -- scenarios ----------------------------------------------------------------
+
+///|
+fn Rig::scenario_rows(self : Rig) -> Unit raise {
+  self.press("100k stress")
+  self.wait("100,000 synthetic rows", 10_000UL, () => {
+    self.list_node().vl_total_rows == 100_000
+  })
+  for _ in 0..<4 {
+    self.mac.step(self.shaper) |> ignore
+  }
+  let list = self.list_node()
+  let entries = self.app.qjs.js_entries()
+  let host_calls = self.app.qjs.host_calls()
+  let accepted = self.mac.stat(0)
+  // The network is left alone for the measurement: only wheel input and
+  // frames run.
+  for _ in 0..<240 {
+    self.scroll(list, 120.0)
+    self.mac.step(self.shaper) |> ignore
+  }
+  let scroll_entries = self.app.qjs.js_entries() - entries
+  let scroll_host_calls = self.app.qjs.host_calls() - host_calls
+  let frames = self.mac.stat(0) - accepted
+  let sy = self.scroll_y(list)
+  if scroll_entries != 0L ||
+    scroll_host_calls != 0L ||
+    frames != 240 ||
+    sy < 20_000.0 {
+    fail(
+      "scroll: entries=\{scroll_entries} host_calls=\{scroll_host_calls} frames=\{frames} y=\{sy}",
+    )
+  }
+  let lr = list.presented_rect
+  let click_y = lr.y + 100.0
+  let expected = "syn-\{((100.0 + sy) / 44.0).floor().to_int()}"
+  let logged = self.app.bundle.log.length()
+  self.click_at(lr.x + 40.0, click_y)
+  self.mac.step(self.shaper) |> ignore
+  let log = self.app.bundle.log
+  if log.length() != logged + 1 {
+    fail("the row click dispatched \{log.length() - logged} times")
+  }
+  let d = log[logged]
+  if d.rc != 0 ||
+    d.action != "select_task" ||
+    d.payload != expected ||
+    d.entries != 1L {
+    fail(
+      "row click: \{d.action} \{d.payload} entries=\{d.entries}, expected \{expected}",
+    )
+  }
+  say("B3_S1", {
+    "frames": Json::number(frames.to_double()),
+    "scroll_js_entries": Json::number(scroll_entries.to_double()),
+    "scroll_host_calls": Json::number(scroll_host_calls.to_double()),
+    "scroll_y": Json::number(sy),
+    "click_action": Json::string(d.action),
+    "click_key": Json::string(d.payload),
+    "expected_key": Json::string(expected),
+    "click_js_entries": Json::number(d.entries.to_double()),
+  })
+  self.press("Live tasks")
+  self.wait("the live rows to come back", 10_000UL, () => {
+    let n = self.app.ctl.feed().rows().length()
+    n > 0 && self.list_node().vl_total_rows == n
+  })
+}
+
+///|
+fn Rig::scenario_ime(self : Rig) -> String raise {
+  let target = self.row("B3 IME target")
+  self.select(target.id)
+  self.wait("the title field to show the task", 10_000UL, () => {
+    self.field("/title") == target.title
+  })
+  // A committed edit first, so the draft the remote write meets is dirty.
+  self.set_value(self.field_after("Priority"), "4")
+  self.wait("the priority edit", 5_000UL, () => {
+    self.status().dirty && self.field("/priority") == "4"
+  })
+  let title = self.field_after("Title")
+  self.click(title)
+  self.wait("the title field to take focus", 10_000UL, () => {
+    self.app.host.driver().ime_model() is Some(m) && m.active
+  })
+  let session = self.app.host.driver().ime_model().unwrap().session
+  let marked = "ren wu"
+  let ts = @mac.host_now_ns()
+  self.send([
+    Key(1U, ts, 0U, 0U, Down, true, false, session, 0UL, "", [
+      SetMarkedText(0, 0, marked.length(), 0, marked, []),
+    ]),
+  ])
+  self.step()
+  self.wait("the composition to show", 5_000UL, () => {
+    self.win.ime_marked_len == marked.length() &&
+    self.win.ime_text.contains(marked)
+  })
+  let before_dirty = self.status().dirty
+  let remote = "MCP 远程改名 \{self.nonce}"
+  let latency = self.external_write(target.id, remote)
+  // The change reached the list; the composing field and its draft did not
+  // move.
+  let model = self.app.host.driver().ime_model().unwrap()
+  let kept = model.marked_len == marked.length() &&
+    model.text.contains(marked) &&
+    self.win.ime_text.contains(marked)
+  let discards = self.mac.stat(1) + self.win.discards
+  let draft_title = self.field("/title")
+  let draft_priority = self.field("/priority")
+  if !kept ||
+    discards != 0 ||
+    draft_title != target.title ||
+    draft_priority != "4" ||
+    !before_dirty ||
+    !self.status().dirty {
+    fail(
+      "IME under a remote write: kept=\{kept} discards=\{discards} title=\{draft_title} priority=\{draft_priority} dirty_before=\{before_dirty}",
+    )
+  }
+  let committed = "任务"
+  self.send([
+    Key(1U, @mac.host_now_ns(), 0U, 0U, Down, true, false, session, 0UL, "", [
+      InsertText(0, 0, committed),
+    ]),
+  ])
+  self.step()
+  self.wait("the committed text to reach the draft", 5_000UL, () => {
+    self.status().dirty && self.field("/title").contains(committed)
+  })
+  say("B3_S2", {
+    "task": Json::string(target.id),
+    "sync_ms": Json::number(latency.to_double()),
+    "discard_ime": Json::number(discards.to_double()),
+    "marked_kept": Json::boolean(kept),
+    "marked_text": Json::string(model.text),
+    "draft_title_during_sync": Json::string(draft_title),
+    "dirty_before_sync": Json::boolean(before_dirty),
+    "draft_priority_after_sync": Json::string(draft_priority),
+    "committed_title": Json::string(self.field("/title")),
+    "remote_title": Json::string(remote),
+  })
+  target.id
+}
+
+///|
+fn Rig::scenario_conflict(self : Rig, id : String) -> Unit raise {
+  // The draft is dirty and based on the revision before the MCP write.
+  let secret = "audit-conflict-\{self.nonce}"
+  self.set_value(self.field_after("Audit note"), secret)
+  self.wait("the audit note to reach the bridge", 5_000UL, () => {
+    self.status().secret_has_value
+  })
+  let hidden = self.assert_secret_hidden(secret)
+  let mine = self.field("/title")
+  self.press("Save Task")
+  self.wait("the 409 conflict", 15_000UL, () => self.status().has_conflict)
+  if !self.status().secret_has_value {
+    fail("the conflict dropped the audit note")
+  }
+  self.press("Rebase & Keep Mine")
+  self.wait("the rebase", 15_000UL, () => {
+    !self.status().has_conflict && !self.status().in_flight
+  })
+  let kept_secret = self.status().secret_has_value
+  if !kept_secret {
+    fail("KeepLocalDraft dropped the audit note")
+  }
+  self.press("Save Task")
+  self.wait("the rebased save", 15_000UL, () => {
+    self.row_by_id(id) is Some(row) &&
+    row.title == mine &&
+    !self.status().dirty &&
+    !self.status().in_flight
+  })
+  let saved = self.row_by_id(id).unwrap()
+  say("B3_409_KEEP", {
+    "task": Json::string(id),
+    "title": Json::string(saved.title),
+    "revision": Json::number(saved.revision.to_double()),
+    "secret_kept_through_conflict": Json::boolean(kept_secret),
+    "secret_hidden": hidden,
+  })
+  // A second conflict, resolved by reloading the server's task.
+  let remote = "MCP reload source \{self.nonce}"
+  self.external_write(id, remote) |> ignore
+  self.set_value(self.field_after("Title"), "本地修改 local edit")
+  self.wait("the local edit", 5_000UL, () => self.status().dirty)
+  self.press("Save Task")
+  self.wait("the second 409", 15_000UL, () => self.status().has_conflict)
+  self.press("Reload Server")
+  self.wait("the reload", 15_000UL, () => {
+    !self.status().has_conflict &&
+    !self.status().dirty &&
+    self.field("/title") == remote
+  })
+  self.wait("the title widget to show the server title", 5_000UL, () => {
+    self.field_after("Title").text == remote
+  })
+  say("B3_409_RELOAD", {
+    "task": Json::string(id),
+    "title": Json::string(self.field("/title")),
+    "base_revision": Json::string(self.field("/expected_revision")),
+  })
+}
+
+///|
+fn Rig::scenario_review(self : Rig) -> Unit raise {
+  let target = self.row("B3 Review target")
+  if !target.needs_review {
+    fail("the review target must start with needs_review=true")
+  }
+  self.select(target.id)
+  self.wait("the check box to show needs_review", 5_000UL, () => {
+    self.field_after("Needs review").text == "[x]"
+  })
+  self.set_value(self.field_after("Status"), "done")
+  self.wait("status=done in the draft", 5_000UL, () => {
+    self.field("/status") == "done"
+  })
+  self.press("Save Task")
+  self.wait("the 422 field error", 15_000UL, () => {
+    self.status().field_errors.iter().any(e => e.0 == "/needs_review")
+  })
+  // The accepted frame's NBAX v5 packet marks the check box, and only it.
+  let mut decoded : @element.DecodedNbax? = None
+  self.wait("an NBAX v5 packet with the invalid check box", 5_000UL, () => {
+    match self.win.ax_bytes {
+      Some(bytes) =>
+        match @element.decode_nbax_v5(bytes) {
+          Ok(d) => {
+            decoded = Some(d)
+            d.nodes.iter().any(n => (n.flags & FLAG_INVALID) != 0U)
+          }
+          Err(_) => false
+        }
+      None => false
+    }
+  })
+  let d = decoded.unwrap()
+  let invalid = d.nodes.filter(n => (n.flags & FLAG_INVALID) != 0U)
+  let checkbox = invalid.iter().all(n => n.role is CheckBox(_))
+  if invalid.length() != 1 || !checkbox {
+    fail(
+      "NBAX v5: \{invalid.length()} invalid nodes, check box only: \{checkbox}",
+    )
+  }
+  say("B3_S3", {
+    "task": Json::string(target.id),
+    "field_errors": Json::array(
+      self.status().field_errors.map(e => Json::string(e.0 + " " + e.1)),
+    ),
+    "nbax_invalid_nodes": Json::number(invalid.length().to_double()),
+    "nbax_invalid_role": Json::string("CheckBox"),
+    "nbax_flags": Json::number(
+      invalid[0].flags.reinterpret_as_int().to_double(),
+    ),
+    "nbax_frame": Json::number(d.frame_id.reinterpret_as_int().to_double()),
+  })
+}
+
+///|
+fn Rig::scenario_replay(self : Rig) -> Unit raise {
+  let target = self.row("B3 Drop target")
+  self.select(target.id)
+  let title = "丢响应重放 Replay \{self.nonce}"
+  self.set_value(self.field_after("Title"), title)
+  let secret = "audit-drop-\{self.nonce}"
+  self.set_value(self.field_after("Audit note"), secret)
+  self.wait("the drop target draft", 5_000UL, () => {
+    self.status().dirty && self.status().secret_has_value
+  })
+  let armed = self.admin_call(Post, "/__drop_next")
+  if armed != 200 {
+    fail("the drop proxy refused to arm (HTTP \{armed})")
+  }
+  self.press("Save Task")
+  self.wait("the lost reply to freeze the write", 30_000UL, () => {
+    self.status().frozen_intent >= 0
+  })
+  let hidden = self.assert_secret_hidden(secret)
+  let frozen = self.status()
+  say("B3_AWAIT_RESTART", {
+    "task": Json::string(target.id),
+    "revision_before": Json::number(target.revision.to_double()),
+    "frozen_key_masked": Json::string(frozen.frozen_key),
+    "secret_hidden": hidden,
+  })
+  let mut gate = 0
+  let deadline = now_ms() + 180_000UL
+  while gate != 200 && now_ms() < deadline {
+    gate = self.admin_call(Get, "/__gate")
+    let pause = now_ms() + 250UL
+    while now_ms() < pause {
+      self.step()
+    }
+  }
+  if gate != 200 {
+    fail("the harness never reopened the drop proxy's gate")
+  }
+  self.wait("the change stream to reconnect", 60_000UL, () => {
+    self.app.sse.is_live()
+  })
+  self.press("Replay Same Key")
+  self.wait("the replay to settle", 30_000UL, () => {
+    let st = self.status()
+    st.frozen_intent < 0 && !st.in_flight && !st.dirty
+  })
+  self.wait("the replayed title in the list", 15_000UL, () => {
+    self.row_by_id(target.id) is Some(row) && row.title == title
+  })
+  let after = self.row_by_id(target.id).unwrap()
+  say("B3_S4_REPLAYED", {
+    "task": Json::string(target.id),
+    "title": Json::string(after.title),
+    "revision_after": Json::number(after.revision.to_double()),
+    "secret_has_value": Json::boolean(self.status().secret_has_value),
+    "secret_hidden": hidden,
+  })
+}
+
+///|
+fn Rig::scenario_sandbox(self : Rig) -> Unit raise {
+  let baseline = @quickjs.live_bytes_total()
+  let probes : Array[(String, String, @quickjs.JsFault)] = [
+    ("loop", "for (;;) {}", TimedOut),
+    (
+      "valueOf",
+      "const o = { valueOf() { for (;;) {} } }; for (;;) { try { +o; } catch (e) {} }",
+      TimedOut,
+    ),
+    (
+      "oom",
+      "const keep = []; for (;;) keep.push(new Array(65536).fill(keep.length));",
+      OutOfMemory,
+    ),
+    (
+      "swallowed_oom",
+      "const keep = []; for (;;) { try { keep.push('x'.repeat(1 << 16) + keep.length); } catch (e) {} }",
+      OutOfMemory,
+    ),
+  ]
+  let results : Map[String, Json] = Map([])
+  for probe in probes {
+    let (name, src, expected) = probe
+    let rt = @quickjs.JsRuntime::new()
+    let started = @mac.host_now_ns()
+    let fault = try rt.eval_module(src, "\{name}.js") catch {
+      @quickjs.JsError(f, _) => Some(f)
+    } noraise {
+      _ => None
+    }
+    let ms = (@mac.host_now_ns() - started).to_double() / 1_000_000.0
+    let peak = rt.peak_bytes()
+    let tripped = rt.oom_tripped()
+    rt.dispose() |> ignore
+    if fault != Some(expected) {
+      fail("sandbox probe \{name}: \{fault.map(fault_name).unwrap_or("none")}")
+    }
+    if expected is OutOfMemory && (!tripped || peak > 33_554_432L) {
+      fail("sandbox probe \{name}: tripped=\{tripped} peak=\{peak}")
+    }
+    if expected is TimedOut && ms > 200.0 {
+      fail("sandbox probe \{name} took \{ms} ms")
+    }
+    results[name] = {
+      "fault": Json::string(fault_name(expected)),
+      "ms": Json::number(ms),
+      "peak_bytes": Json::number(peak.to_double()),
+    }
+    // The host stays responsive after each runaway script.
+    let frames = self.mac.stat(0)
+    self.app.host.driver().scene().mark_dirty(@engine.dirty_paint)
+    self.step()
+    if self.mac.stat(0) <= frames {
+      fail("the host stopped presenting after the \{name} probe")
+    }
+  }
+  if @quickjs.live_bytes_total() != baseline {
+    fail("a sandbox probe leaked \{@quickjs.live_bytes_total() - baseline} B")
+  }
+  // 100 mount/frame/dispose rounds of the real bundle on its own host.
+  let host = @runtime_abi.RuntimeHost::new(
+    @signal.SceneDriver::new(
+      @signal.Graph::new(),
+      viewport_w=900.0,
+      viewport_h=600.0,
+    ),
+    @runtime_abi.HostConfig::new(
+      contract_version=@shared.CONTRACT_VERSION,
+      contract_sha256=@shared.CONTRACT_SHA256,
+      platform="macos",
+      write_only_fields=@shared.write_only_fields(),
+    ),
+    forms=offline_forms(),
+  )
+  @shared.register_styles(host)
+  let bundle = @quickjs.QuickJsBundle::from_file(host, self.args.bundle)
+  if host.load(bundle, bundle.row_templates_json()) != 0 {
+    fail("the sandbox host refused the bundle")
+  }
+  let shaper = @engine.DeterministicMetricsShaper::new()
+  for round in 0..<100 {
+    if host.mount() != 0 {
+      fail("mount round \{round} failed")
+    }
+    host.dispatch_pending() |> ignore
+    host.drain(4) |> ignore
+    guard host.flush(shaper) is Frame(_, Some(Accepted)) else {
+      fail("round \{round} presented no frame")
+    }
+    if host.dispose(host.root_scope()) != 0 || host.live_handles() != 0 {
+      fail("round \{round} left \{host.live_handles()} handles")
+    }
+  }
+  bundle.runtime().run_gc()
+  let live_before_close = bundle.runtime().live_bytes()
+  host.close() |> ignore
+  let leaked = @quickjs.live_bytes_total() - baseline
+  if leaked != 0L || !bundle.is_closed() {
+    fail("100 rounds leaked \{leaked} B")
+  }
+  say("B3_S5", {
+    "probes": Json::object(results),
+    "rounds": Json::number(100.0),
+    "live_bytes_before_close": Json::number(live_before_close.to_double()),
+    "live_bytes_after_close": Json::number(leaked.to_double()),
+    "memory_limit_bytes": Json::number(
+      @quickjs.default_memory_limit_bytes.to_double(),
+    ),
+    "timeout_ms": Json::number(@quickjs.default_timeout_ms.to_double()),
+  })
+}
+
+///|
+fn fault_name(f : @quickjs.JsFault) -> String {
+  match f {
+    Threw => "Threw"
+    Pending => "Pending"
+    OutOfMemory => "OutOfMemory"
+    UnhandledRejection => "UnhandledRejection"
+    TimedOut => "TimedOut"
+    Poisoned => "Poisoned"
+    BadState => "BadState"
+  }
+}
+
+///|
+/// A `TaskForms` with no transport, for runs that never write.
+fn offline_forms() -> @shared.TaskForms {
+  let bridge = @runtime_bridge.RuntimeBridge::new(
+    identity=@headless.IntentScope::new(
+      service_origin="http://127.0.0.1",
+      tenant="local",
+      subject="sandbox",
+    ),
+    keys=@headless.KeyMint::new(
+      @headless.SequenceKeySource::new(prefix="tsx-sandbox"),
+    ),
+  )
+  @shared.register_taskdesk_ops(bridge) |> ignore
+  @shared.TaskForms::new(bridge, clock=now_ms)
+}
+
+///|
+fn run_verify(args : Args) -> Bool raise {
+  let win : RecorderWindow = {
+    discards: 0,
+    ax_bytes: None,
+    ax_packets: 0,
+    ime_text: "",
+    ime_marked_len: 0,
+  }
+  let app = App::new(args)
+  defer app.dispose()
+  let rig : Rig = {
+    args,
+    app,
+    mac: @mac.SignalMacHost::new(
+      app.host,
+      win,
+      width_pt=1120.0,
+      height_pt=720.0,
+    ),
+    win,
+    shaper: @engine.DeterministicMetricsShaper::new(),
+    admin: @ob_macos.ClientPool::new(base_url=args.url),
+    admin_ticket: 0,
+    nonce: (@mac.host_now_ns() % 1_000_000UL).to_string(),
+  }
+  defer rig.admin.dispose()
+  rig.wait("the live list", 20_000UL, () => {
+    let n = app.ctl.feed().rows().length()
+    app.attached &&
+    n > 0 &&
+    rig.list_node().vl_total_rows == n &&
+    app.sse.is_live()
+  })
+  say("B3_READY", {
+    "rows": Json::number(app.ctl.feed().rows().length().to_double()),
+    "list_h": Json::number(app.ctl.list_handle().to_double()),
+    "contract": Json::string(@shared.CONTRACT_VERSION),
+    "engine": Json::string(@quickjs.engine_version()),
+    "db": Json::string(args.db),
+    "server_bin": Json::string(args.server_bin),
+    "nonce": Json::string(rig.nonce),
+  })
+  rig.scenario_rows()
+  let ime_task = rig.scenario_ime()
+  rig.scenario_conflict(ime_task)
+  rig.scenario_review()
+  rig.scenario_replay()
+  rig.scenario_sandbox()
+  say("B3_PASS", {
+    "accepted_frames": Json::number(rig.mac.stat(0).to_double()),
+    "ax_packets": Json::number(rig.mac.stat(8).to_double()),
+    "bundle_errors": Json::number(app.host.bundle_errors().0.to_double()),
+  })
+  true
+}

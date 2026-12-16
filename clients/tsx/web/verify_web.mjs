@@ -1,0 +1,394 @@
+// The Web half of verify_b3_e2e.mjs: the same scenarios as the macOS host,
+// in headless Chrome over CDP. Pointer, wheel, typing and IME go through
+// Chrome's real input pipeline (Input.*); field values set "through
+// assistive technology" go through the page's AX mirror, as a screen reader
+// would.
+
+import { spawn } from "node:child_process";
+import { access } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+
+const CHROME = process.env.CHROME_PATH ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+const BUDGET_MS = 1_000;
+
+const HELPERS = `globalThis.__b3 = (() => {
+  const mirror = document.querySelector("#mirror");
+  const canvas = document.querySelector("#surface");
+  const frame = () => new Promise((done) => requestAnimationFrame(() => done()));
+  const nodes = () => [...mirror.querySelectorAll("[data-nb-id]")];
+  const label = (el) => el.getAttribute("aria-label") ?? "";
+  function rect(el) {
+    let x = 0, y = 0;
+    for (let at = el; at && at !== mirror; at = at.parentElement) {
+      x += parseFloat(at.style.left) || 0;
+      y += parseFloat(at.style.top) || 0;
+    }
+    return { x, y, w: parseFloat(el.style.width), h: parseFloat(el.style.height) };
+  }
+  function centre(el) {
+    const r = rect(el), c = canvas.getBoundingClientRect();
+    return { x: c.x + r.x + r.w / 2, y: c.y + r.y + r.h / 2 };
+  }
+  const byLabel = (text) => nodes().find((el) => label(el) === text && !el.getAttribute("role"));
+  function fieldAfter(text) {
+    const all = nodes(), at = all.indexOf(byLabel(text));
+    return all.slice(at + 1).find((el) => ["textbox", "checkbox"].includes(el.getAttribute("role")));
+  }
+  const button = (text) => nodes().find((el) => el.getAttribute("role") === "button" && label(el) === text);
+  const option = (prefix) => nodes().find((el) => el.getAttribute("role") === "option" && label(el).startsWith(prefix));
+  const options = () => nodes().filter((el) => el.getAttribute("role") === "option");
+  const list = () => nodes().find((el) => el.getAttribute("role") === "listbox");
+  function setValue(el, text) {
+    el.textContent = text;
+    el.dispatchEvent(new InputEvent("input", { bubbles: true }));
+  }
+  return { frame, nodes, rect, centre, byLabel, fieldAfter, button, option, options, list, setValue };
+})(); true`;
+
+// Each round gets a fresh Wasm instance and a fresh bundle module instance
+// (a distinct query string), with the page's real shaper and renderer on a
+// detached canvas; input, IME and AX imports are inert.
+const LIFECYCLE_ROUNDS = `(async () => {
+  const { instantiateTsxApp } = await import("/platform/web_signal/js/nb_tsx_web_host.mjs");
+  const { createShaper } = await import("/platform/web/js/nb_text_shaper.mjs");
+  const { createRenderer } = await import("/platform/web/js/nb_canvas_renderer.mjs");
+  const bytes = await (await fetch("/taskdesk_tsx.wasm")).arrayBuffer();
+  const module = await WebAssembly.compile(bytes, { builtins: ["js-string"], importedStringConstants: "_" });
+  const templatesJson = await (await fetch("/dist/row_templates.ir.json")).text();
+  const needed = WebAssembly.Module.imports(module)
+    .filter((entry) => entry.module === "host" && entry.kind === "function" && !entry.name.startsWith("nb_app_"))
+    .map((entry) => entry.name);
+  const peak = { handles: 0, nodes: 0 }, after_dispose = { handles: 0, nodes: 0 };
+  for (let round = 0; round < 100; round++) {
+    const { default: app } = await import("/dist/app.bundle.js?round=" + round);
+    const canvas = document.createElement("canvas");
+    const shaper = createShaper(), renderer = createRenderer(canvas, shaper);
+    const imports = { ...shaper.imports, ...renderer.imports };
+    for (const name of needed) if (typeof imports[name] !== "function") imports[name] = () => 0;
+    const session = await instantiateTsxApp(module, { app, templatesJson, imports });
+    const rc = session.mount();
+    if (rc !== 0) throw new Error("round " + round + ": mount returned " + rc);
+    session.step(1120, 720, 1);
+    peak.handles = Math.max(peak.handles, session.stat(6));
+    peak.nodes = Math.max(peak.nodes, session.stat(7));
+    session.dispose();
+    after_dispose.handles = Math.max(after_dispose.handles, session.stat(6));
+    after_dispose.nodes = Math.max(after_dispose.nodes, session.stat(7));
+  }
+  return { rounds: 100, peak, after_dispose };
+})()`;
+
+export async function verifyWeb(tmp, h) {
+  await access(CHROME).catch(() => {
+    throw new Error(`Chrome not found at ${CHROME} (set CHROME_PATH)`);
+  });
+  const nativebit = resolve(h.TSX, "../../../nativebit");
+  const { withChromePage } = await import(pathToFileURL(join(nativebit, "scripts/chrome_page.mjs")));
+  let env, web;
+  try {
+    env = await h.stack(tmp, "web");
+    web = spawn(process.execPath, [join(h.TSX, "serve_web.mjs"), "--upstream", `127.0.0.1:${env.proxy.port}`, "--listen", "0", "--wasm", h.WEB_WASM], {
+      env: { ...process.env, TASKDESK_TOKEN: h.TOKEN },
+      stdio: ["ignore", "pipe", "inherit"],
+    });
+    const url = await new Promise((done, fail) => {
+      let out = "";
+      web.stdout.on("data", (chunk) => {
+        out += chunk;
+        const match = /listening on (http:\S+)/.exec(out);
+        if (match) done(match[1]);
+      });
+      web.once("exit", (code) => fail(new Error(`serve_web exited with ${code}`)));
+    });
+    let report;
+    await withChromePage(CHROME, async (call) => {
+      report = await scenarios(call, url, env, tmp, h);
+    }, 30_000);
+    return report;
+  } finally {
+    web?.kill();
+    await h.teardown(env);
+  }
+}
+
+async function scenarios(call, url, env, tmp, h) {
+  const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+  async function ev(expression) {
+    const result = await call("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
+    if (result.exceptionDetails) {
+      throw new Error(`${expression.slice(0, 120)}: ${result.exceptionDetails.exception?.description ?? JSON.stringify(result.exceptionDetails)}`);
+    }
+    return result.result.value;
+  }
+  async function wait(label, expression, timeout = 15_000) {
+    const deadline = Date.now() + timeout;
+    for (;;) {
+      const value = await ev(expression);
+      if (value) return value;
+      if (Date.now() > deadline) {
+        throw new Error(`web: timed out waiting for ${label}: ${JSON.stringify(await ev("__taskdesk.state()"))}`);
+      }
+      await sleep(20);
+    }
+  }
+  const state = () => ev("__taskdesk.state()");
+  const status = () => ev("__taskdesk.formStatus()");
+  const field = (pointer) => ev(`__taskdesk.wasm.td_field(${JSON.stringify(pointer)})`);
+  const frames = (n = 1) => ev(`(async () => { for (let i = 0; i < ${n}; i++) await __b3.frame(); return true; })()`);
+  async function mouse(x, y) {
+    for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) {
+      await call("Input.dispatchMouseEvent", { type, x, y, button: "left", buttons: type === "mousePressed" ? 1 : 0, clickCount: 1 });
+    }
+    await frames(2);
+  }
+  // Waits for the target to be published: a status effect shows its buttons
+  // a few frames after the status changes.
+  async function click(selector) {
+    const at = await wait(selector, `(() => { const el = ${selector}; return el ? __b3.centre(el) : null; })()`, 5_000);
+    await mouse(at.x, at.y);
+  }
+  // Plain keystrokes (a secret field takes keys, not IME text).
+  async function typeKeys(text) {
+    for (const ch of text) {
+      const code = /[a-z]/i.test(ch) ? "Key" + ch.toUpperCase() : /[0-9]/.test(ch) ? "Digit" + ch : ch === "-" ? "Minus" : "";
+      await call("Input.dispatchKeyEvent", { type: "keyDown", key: ch, code, text: ch, unmodifiedText: ch });
+      await call("Input.dispatchKeyEvent", { type: "keyUp", key: ch, code });
+    }
+    await frames(2);
+  }
+  const press = (label) => click(`__b3.button(${JSON.stringify(label)})`);
+  const axSet = async (selector, text) => {
+    await ev(`(() => { __b3.setValue(${selector}, ${JSON.stringify(text)}); return true; })()`);
+    await frames(2);
+  };
+  async function select(prefix) {
+    await click(`__b3.option(${JSON.stringify(prefix)})`);
+    const id = await wait(`the row ${prefix}`, `(() => { const s = __taskdesk.state(); const row = s.rows.find((r) => r.title.startsWith(${JSON.stringify(prefix)})); return row && s.form.task === row.id ? row.id : null; })()`);
+    return id;
+  }
+  const rowById = async (id) => (await state()).rows.find((row) => row.id === id);
+  async function hidden(secret) {
+    const probe = await ev(`(() => {
+      const s = ${JSON.stringify(secret)};
+      const ime = [...document.querySelectorAll("textarea, input, [contenteditable]")].map((el) => el.value ?? el.textContent).join("|");
+      return {
+        state: __taskdesk.wasm.td_state().includes(s),
+        dom: document.documentElement.outerHTML.includes(s),
+        mirror: document.querySelector("#mirror").textContent.includes(s),
+        inputs: ime.includes(s),
+        storage: JSON.stringify({ ...localStorage, ...sessionStorage }).includes(s),
+      };
+    })()`);
+    if (Object.values(probe).some(Boolean)) throw new Error(`web: the audit note leaked: ${JSON.stringify(probe)}`);
+    return probe;
+  }
+  const mcp = [];
+  async function externalWrite(id, title) {
+    const started = Date.now();
+    const written = await env.stdio.rename(env.db, id, title, `b3-web-mcp-${mcp.length}`);
+    const written_at = Date.now();
+    await wait("the MCP write in the list", `__taskdesk.state().rows.some((r) => r.id === ${JSON.stringify(id)} && r.title === ${JSON.stringify(title)})`, 10_000);
+    const entry = { task: id, title, revision: written.revision, seenMs: Date.now() - written_at, roundTripMs: Date.now() - started };
+    mcp.push(entry);
+    return entry;
+  }
+
+  await call("Page.enable");
+  await call("Runtime.enable");
+  await call("Emulation.setDeviceMetricsOverride", { width: 1200, height: 800, deviceScaleFactor: 1, mobile: false });
+  await call("Page.navigate", { url });
+  await wait("the page", `document.documentElement.dataset.ready === "1"`, 30_000);
+  await ev(HELPERS);
+  await wait("the live list", `(() => { const s = __taskdesk.state(); return s.link === "live" && s.rows.length >= 6 && __b3.options().length === s.rows.length; })()`);
+  const nonce = String(Date.now() % 1_000_000);
+  const seen = {};
+  const ready = await state();
+  seen.B3_READY = { rows: ready.rows.length, list_h: ready.list_h, nonce };
+  console.log(`[web] B3_READY ${JSON.stringify(seen.B3_READY)}`);
+
+  // (1) 100,000 rows, 240 wheel frames with no app JS, one row click.
+  await press("100k stress");
+  await wait("100,000 synthetic rows", `__b3.options()[0]?.getAttribute("aria-setsize") === "100000"`);
+  await frames(4);
+  const list = await ev(`__b3.centre(__b3.list())`);
+  const before = await ev(`({ entries: __taskdesk.appJsCalls, frames: __taskdesk.stat(0), statEntries: __taskdesk.stat(5) })`);
+  for (let i = 0; i < 240; i++) {
+    await call("Input.dispatchMouseEvent", { type: "mouseWheel", x: list.x, y: list.y, deltaX: 0, deltaY: 120 });
+    await frames(1);
+  }
+  await frames(2);
+  const after = await ev(`({ entries: __taskdesk.appJsCalls, frames: __taskdesk.stat(0) })`);
+  await frames(1);
+  const statEntries = await ev(`__taskdesk.stat(5)`);
+  if (statEntries !== before.statEntries) {
+    throw new Error(`web S1: stat(5) changed during scroll: ${before.statEntries} -> ${statEntries}`);
+  }
+  const target = await ev(`(() => {
+    const box = __b3.rect(__b3.list());
+    const row = __b3.options().find((el) => { const r = __b3.rect(el); return r.y >= box.y + 44 && r.y + r.h <= box.y + box.h - 44; });
+    return { key: "syn-" + (Number(row.getAttribute("aria-posinset")) - 1), at: __b3.centre(row) };
+  })()`);
+  const clickBefore = await ev(`({ entries: __taskdesk.appJsCalls, logged: __taskdesk.dispatches().length })`);
+  await mouse(target.at.x, target.at.y);
+  const clicked = await ev(`({ log: __taskdesk.dispatches(), entries: __taskdesk.appJsCalls, selected: __taskdesk.wasm.td_selected_key() })`);
+  const fresh = clicked.log.slice(clickBefore.logged);
+  if (fresh.length !== 1) throw new Error(`web S1: the row click dispatched ${fresh.length} times: ${JSON.stringify(fresh)}`);
+  seen.B3_S1 = {
+    frames: after.frames - before.frames,
+    scroll_js_entries: after.entries - before.entries,
+    click_action: fresh[0][0],
+    click_key: fresh[0][1],
+    expected_key: target.key,
+    selected_key: clicked.selected,
+    click_js_entries: clicked.entries - clickBefore.entries,
+  };
+  console.log(`[web] B3_S1 ${JSON.stringify(seen.B3_S1)}`);
+  if (seen.B3_S1.selected_key !== seen.B3_S1.click_key) throw new Error("web S1: the list selected another row");
+  await press("Live tasks");
+  await wait("the live rows", `(() => { const s = __taskdesk.state(); return !s.stress && __b3.options().length === s.rows.length && __b3.options()[0]?.getAttribute("aria-setsize") === String(s.rows.length); })()`);
+
+  // (2) Chinese IME composition held across an external MCP write.
+  const imeTask = await select("B3 IME target");
+  // A committed edit first, so the draft the remote write meets is dirty.
+  await axSet(`__b3.fieldAfter("Priority")`, "4");
+  await wait("the priority edit", `__taskdesk.formStatus().dirty && __taskdesk.wasm.td_field("/priority") === "4"`, 5_000);
+  await click(`__b3.fieldAfter("Title")`);
+  const marked = "ren wu";
+  await call("Input.imeSetComposition", { text: marked, selectionStart: marked.length, selectionEnd: marked.length });
+  await frames(2);
+  const composing = await wait("the composition", `__b3.fieldAfter("Title").textContent.includes(${JSON.stringify(marked)}) && __b3.fieldAfter("Title").textContent`, 5_000);
+  const dirtyBefore = (await status()).dirty;
+  const remote = `MCP 远程改名 ${nonce}`;
+  const sync = await externalWrite(imeTask, remote);
+  await frames(2);
+  const markedAfter = await ev(`__b3.fieldAfter("Title").textContent`);
+  const discards = await ev(`__taskdesk.stat(2)`);
+  const draftTitle = await field("/title");
+  const draftPriority = await field("/priority");
+  const kept = markedAfter === composing;
+  if (!kept || discards !== 0 || draftTitle !== "B3 IME target" || draftPriority !== "4" || !dirtyBefore || !(await status()).dirty) {
+    throw new Error(`web S2: kept=${kept} (${composing} -> ${markedAfter}) discards=${discards} title=${draftTitle} priority=${draftPriority} dirty_before=${dirtyBefore}`);
+  }
+  await call("Input.insertText", { text: "任务" });
+  await frames(2);
+  await wait("the committed text", `__taskdesk.formStatus().dirty && __taskdesk.wasm.td_field("/title").includes("任务")`, 5_000);
+  seen.B3_S2 = {
+    task: imeTask,
+    sync_ms: sync.seenMs,
+    discard_ime: discards,
+    marked_kept: kept,
+    marked_text: markedAfter,
+    draft_title_during_sync: draftTitle,
+    dirty_before_sync: dirtyBefore,
+    draft_priority_after_sync: draftPriority,
+    committed_title: await field("/title"),
+    remote_title: remote,
+  };
+  console.log(`[web] B3_S2 ${JSON.stringify(seen.B3_S2)}`);
+
+  // (4a) 409: Keep my draft (the audit note survives), then Reload.
+  const conflictSecret = `audit-conflict-${nonce}`;
+  await click(`__b3.fieldAfter("Audit note")`);
+  await typeKeys(conflictSecret);
+  await frames(2);
+  await wait("the audit note", `__taskdesk.formStatus().secret_has_value`, 5_000);
+  const hiddenKeep = await hidden(conflictSecret);
+  const mine = await field("/title");
+  await press("Save Task");
+  await wait("the 409", `__taskdesk.formStatus().has_conflict`);
+  if (!(await status()).secret_has_value) throw new Error("web: the conflict dropped the audit note");
+  await press("Rebase & Keep Mine");
+  await wait("the rebase", `(() => { const s = __taskdesk.formStatus(); return !s.has_conflict && !s.in_flight; })()`);
+  const keptSecret = (await status()).secret_has_value;
+  if (!keptSecret) throw new Error("web: KeepLocalDraft dropped the audit note");
+  await press("Save Task");
+  await wait("the rebased save", `(() => { const s = __taskdesk.formStatus(); const row = __taskdesk.state().rows.find((r) => r.id === ${JSON.stringify(imeTask)}); return row && row.title === ${JSON.stringify(mine)} && !s.dirty && !s.in_flight; })()`);
+  seen.B3_409_KEEP = {
+    task: imeTask,
+    title: mine,
+    revision: (await rowById(imeTask)).revision,
+    secret_kept_through_conflict: keptSecret,
+    secret_hidden: hiddenKeep,
+  };
+  console.log(`[web] B3_409_KEEP ${JSON.stringify(seen.B3_409_KEEP)}`);
+  const reloadSource = `MCP reload source ${nonce}`;
+  await externalWrite(imeTask, reloadSource);
+  await axSet(`__b3.fieldAfter("Title")`, "本地修改 local edit");
+  await wait("the local edit", `__taskdesk.formStatus().dirty`, 5_000);
+  await press("Save Task");
+  await wait("the second 409", `__taskdesk.formStatus().has_conflict`);
+  await press("Reload Server");
+  await wait("the reload", `(() => { const s = __taskdesk.formStatus(); return !s.has_conflict && !s.dirty && __taskdesk.wasm.td_field("/title") === ${JSON.stringify(reloadSource)}; })()`);
+  await wait("the title widget", `__b3.fieldAfter("Title").textContent === ${JSON.stringify(reloadSource)}`, 5_000);
+  seen.B3_409_RELOAD = { task: imeTask, title: await field("/title"), base_revision: await field("/expected_revision") };
+  console.log(`[web] B3_409_RELOAD ${JSON.stringify(seen.B3_409_RELOAD)}`);
+
+  // (3) Cross-field 422: the check box, and only it, is aria-invalid.
+  const reviewTask = await select("B3 Review target");
+  await wait("the review target's needs_review=true", `__taskdesk.wasm.td_field("/needs_review") === "true"`, 5_000);
+  await wait("the check box to show needs_review", `__b3.fieldAfter("Needs review").getAttribute("aria-checked") === "true"`, 5_000);
+  await axSet(`__b3.fieldAfter("Status")`, "done");
+  await wait("status=done", `__taskdesk.wasm.td_field("/status") === "done"`, 5_000);
+  await press("Save Task");
+  await wait("the 422", `__taskdesk.formStatus().field_errors.some((e) => e.startsWith("/needs_review "))`);
+  const invalid = await wait("aria-invalid in the mirror", `(() => {
+    const marked = [...document.querySelectorAll('#mirror [aria-invalid="true"]')];
+    return marked.length ? marked.map((el) => ({ role: el.getAttribute("role"), id: el.dataset.nbId, error: el.getAttribute("aria-errormessage") })) : null;
+  })()`, 5_000);
+  if (invalid.length !== 1 || invalid[0].role !== "checkbox") throw new Error(`web S3: ${JSON.stringify(invalid)}`);
+  seen.B3_S3 = {
+    task: reviewTask,
+    field_errors: (await status()).field_errors,
+    aria_invalid: `${invalid.length} node (role=${invalid[0].role})`,
+  };
+  console.log(`[web] B3_S3 ${JSON.stringify(seen.B3_S3)}`);
+
+  // (4b) A committed write whose reply is lost, SIGKILL, restart, replay.
+  const dropTask = await select("B3 Drop target");
+  const dropTitle = `丢响应重放 Replay ${nonce}`;
+  await axSet(`__b3.fieldAfter("Title")`, dropTitle);
+  const dropSecret = `audit-drop-${nonce}`;
+  await click(`__b3.fieldAfter("Audit note")`);
+  await typeKeys(dropSecret);
+  await frames(2);
+  await wait("the drop draft", `(() => { const s = __taskdesk.formStatus(); return s.dirty && s.secret_has_value; })()`, 5_000);
+  const armed = await env.proxy.admin("POST", "/__drop_next");
+  if (armed.status !== 200) throw new Error(`web: the drop proxy refused to arm (${armed.status})`);
+  await press("Save Task");
+  await wait("the frozen write", `__taskdesk.state().form.has_frozen`, 30_000);
+  const hiddenDrop = await hidden(dropSecret);
+  const lost = h.lostWriteFacts(env.db, dropTask);
+  lost.proxy = await env.proxy.state();
+  seen.B3_AWAIT_RESTART = { task: dropTask, frozen_key_masked: (await status()).frozen_key, secret_hidden: hiddenDrop };
+  console.log(`[web] B3_AWAIT_RESTART ${JSON.stringify(seen.B3_AWAIT_RESTART)}`);
+  await h.restartBehindProxy(env, tmp, "web");
+  await wait("the change stream to come back", `__taskdesk.state().link === "live"`, 60_000);
+  await press("Replay Same Key");
+  await wait("the replay", `(() => { const s = __taskdesk.formStatus(); return !__taskdesk.state().form.has_frozen && !s.in_flight && !s.dirty; })()`, 30_000);
+  await wait("the replayed title", `__taskdesk.state().rows.some((r) => r.id === ${JSON.stringify(dropTask)} && r.title === ${JSON.stringify(dropTitle)})`);
+  seen.B3_S4_REPLAYED = {
+    task: dropTask,
+    title: dropTitle,
+    revision_after: (await rowById(dropTask)).revision,
+    secret_has_value: (await status()).secret_has_value,
+  };
+  console.log(`[web] B3_S4_REPLAYED ${JSON.stringify(seen.B3_S4_REPLAYED)}`);
+
+  // (5) The 16 ms / 32 MiB limits belong to QuickJS (macOS). The browser's
+  // half: 100 instances of the same module and bundle, each mounted,
+  // stepped and disposed, leave no live handle or scene node behind.
+  seen.B3_S5 = await ev(LIFECYCLE_ROUNDS);
+  console.log(`[web] B3_S5 ${JSON.stringify(seen.B3_S5)}`);
+  if (seen.B3_S5.after_dispose.handles !== 0 || seen.B3_S5.after_dispose.nodes !== 0 || seen.B3_S5.peak.handles === 0) {
+    throw new Error(`web S5: ${JSON.stringify(seen.B3_S5)}`);
+  }
+
+  // Leaks: nowhere in the page, nowhere on disk.
+  for (const secret of [conflictSecret, dropSecret]) await hidden(secret);
+  h.assertNoPlaintext(env.db, [conflictSecret, dropSecret]);
+  const afterFacts = h.lostWriteFacts(env.db, dropTask);
+  const report = h.summarize("web", seen, mcp, lost, afterFacts, env);
+  if (mcp[0].seenMs >= BUDGET_MS) throw new Error(`web S2: SSE took ${mcp[0].seenMs} ms`);
+  return report;
+}

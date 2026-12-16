@@ -1,0 +1,25 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "z23cc/taskdesk_tsx/macos"
+
+// Values
+
+// Errors
+
+// Types and methods
+type App
+
+type Args
+
+type Dispatch
+
+type ObservedBundle
+
+type RecorderWindow
+
+type Rig
+
+type SseLink
+
+// Type aliases
+
+// Traits
