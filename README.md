@@ -4,8 +4,10 @@ A shared task desk for people and local agents. Edit tasks in the macOS app and
 let an agent read or update the same SQLite database through MCP. REST and a
 Server-Sent Events (SSE) change feed are available to other local clients.
 
-**macOS Tier 1 Preview** includes the native desktop and local server. **Web and
-Windows are Tier 2**, planned for later.
+**macOS Tier 1 Preview** includes the native desktop and local server. A
+[TSX slice](#the-tsx-slice) runs one `TaskDeskSlice.tsx` on macOS and in the
+browser against the same server. It is built from source and is not part of the
+preview package. **Windows is Tier 2**, planned for later.
 
 ## Get started in three minutes
 
@@ -132,6 +134,11 @@ taskdesk/
 │   ├── app.mbt        # state, update, and the one event-loop tick
 │   ├── view.mbt       # top bar, list, full-widget form, recovery panels
 │   └── smoke.mbt      # --smoke: the same code driven without a window
+├── clients/tsx/       # TSX slice: one TaskDeskSlice.tsx on macOS (QuickJS-NG) and Web (Wasm GC)
+│   ├── src/           # TaskDeskSlice.tsx and its generated contract types
+│   ├── shared/        # op_binding RuntimeBridge behind NativeBit's FormPort, list feed
+│   ├── macos/         # taskdesk_tsx.exe host
+│   └── web/           # taskdesk_tsx.wasm host page, served by serve_web.mjs
 └── scripts/           # source launcher, end-to-end checks and preview packaging
 ```
 
@@ -277,6 +284,25 @@ reconnect. SSE bytes arrive on a background thread and cannot wake the UI as OS 
 would, so the wait has to be capped; `WindowSource` still requests a frame only when
 something changed, so an idle stream costs a queue check and no rendering.
 
+## The TSX slice
+
+`clients/tsx/` compiles `src/TaskDeskSlice.tsx` once with NativeBit's `nb-tsx`
+and runs the same bundle on two hosts: `taskdesk_tsx.exe` embeds QuickJS-NG on
+macOS, and the browser runs it next to `taskdesk_tsx.wasm`. Form fields go
+through op_binding, so conflicts, lost replies and the write-only audit note
+behave as in the desktop. Building needs Bun 1.4.5 or later.
+
+```sh
+bash ../nativebit/js_runtime/quickjs/build.sh   # once: the QuickJS-NG archive
+bash clients/tsx/build_release.sh               # check the bundle, build both hosts, size budgets
+bash clients/tsx/run_macos.sh                   # macOS window with its own server
+TASKDESK_TOKEN=human-alice node clients/tsx/serve_web.mjs --upstream 127.0.0.1:8787
+```
+
+`serve_web.mjs` serves the Web page on loopback and proxies the API to a
+running server. The token stays in the `Authorization` header and is never put
+in a URL.
+
 ## Verify
 
 Run these commands from the repository root. The server suite adds Guard Malloc
@@ -285,6 +311,7 @@ on macOS. The desktop suite and preview packaging require macOS.
 ```sh
 python3 scripts/verify_e2e.py
 python3 scripts/verify_desktop_e2e.py
+node clients/tsx/verify_b3_e2e.mjs
 bash scripts/package_macos_preview.sh --verify
 ```
 
