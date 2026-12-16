@@ -4,6 +4,7 @@
 import { spawn } from "node:child_process";
 import { access } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 
 const CHROME = process.env.CHROME_PATH ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
@@ -276,7 +277,21 @@ async function scenarios(page, url, env, tmp, h, browser) {
   await ev(HELPERS);
   await wait("the live link with a list request in flight", `__taskdesk.state().link === "live" &&
     __taskdesk.wasm.td_l_request_count() === 1`);
-  if (!(await env.proxy.state()).list_held) throw new Error("web C0: the list request did not reach the proxy");
+  // The Wasm queue can be visible before the request reaches the proxy.
+  const listDeadline = AbortSignal.timeout(5_000);
+  let proxyState = null;
+  try {
+    do {
+      proxyState = await env.proxy.state(listDeadline);
+      if (proxyState.list_held) break;
+      await delay(20, undefined, { signal: listDeadline });
+    } while (!listDeadline.aborted);
+  } catch (error) {
+    if (!listDeadline.aborted) throw error;
+  }
+  if (!proxyState?.list_held) {
+    throw new Error(`web C0: the list request did not reach the proxy within 5 s (last proxy state: ${JSON.stringify(proxyState)})`);
+  }
   await frames(2);
   const held = await ev(`(async () => {
     const before = __taskdesk.rafCount;

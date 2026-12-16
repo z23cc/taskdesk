@@ -146,12 +146,12 @@ class Proxy {
   get url() {
     return `http://127.0.0.1:${this.port}`;
   }
-  async admin(method, path, body) {
-    const response = await fetch(this.url + path, { method, body });
+  async admin(method, path, body, signal) {
+    const response = await fetch(this.url + path, { method, body, signal });
     return { status: response.status, text: await response.text() };
   }
-  async state() {
-    return JSON.parse((await this.admin("GET", "/__state")).text);
+  async state(signal) {
+    return JSON.parse((await this.admin("GET", "/__state", undefined, signal)).text);
   }
   stop() {
     this.process.kill("SIGTERM");
