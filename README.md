@@ -1,8 +1,120 @@
 # TaskDesk
 
-A human + agent task desk built on [WebBit](https://github.com/z23cc/webbit) 0.5: one SQLite file,
-one contract, four ways in — REST, Streamable HTTP MCP, STDIO MCP, and a cross-process SSE change
-stream.
+A shared task desk for people and local agents. Edit tasks in the macOS app and
+let an agent read or update the same SQLite database through MCP. REST and a
+Server-Sent Events (SSE) change feed are available to other local clients.
+
+**macOS Tier 1 Preview** includes the native desktop and local server. **Web and
+Windows are Tier 2**, planned for later.
+
+## Get started in three minutes
+
+### From the macOS preview ZIP
+
+1. Get `TaskDesk-macOS-Preview.zip` from a shared build or the
+   **TaskDesk-macOS-Preview** artifact of a successful macOS CI run. If GitHub
+   wraps the artifact in a download ZIP, extract it to get the preview ZIP.
+2. Extract the preview ZIP. Open Terminal in the extracted
+   `TaskDesk-macOS-Preview` folder and run `./start-taskdesk.sh`.
+3. Edit a task and use **Copy STDIO MCP Cmd** in the top bar to get the command
+   for your agent.
+
+The package includes the app, server and launcher. `PREVIEW-README.md` records the
+build's CPU architecture, minimum macOS version and ad-hoc signing details.
+Tasks persist at `~/Library/Application Support/TaskDesk/taskdesk.db`. The
+launcher prints the loopback URL and stops the server when the app quits or
+when you press Ctrl-C.
+
+### From source
+
+On an Apple silicon Mac with the Xcode command-line tools, MoonBit
+`1.0.0-rc2+ca74ebe6d` and Python 3 installed, run these commands from the parent
+folder that will hold the three repositories.
+
+```sh
+git clone https://github.com/z23cc/taskdesk.git
+git clone --branch main https://github.com/z23cc/nativebit.git
+git clone --branch main https://github.com/z23cc/op_binding.git
+cd taskdesk
+moon update
+bash scripts/run.sh
+```
+
+The source launcher builds the server and app, starts a local server and opens
+the task window. It stores tasks in `_build/taskdesk.db` and prints the URL and
+STDIO command. A new database starts with three example tasks seeded once.
+
+## Connect Claude Code or Codex
+
+Use the absolute executable and database paths from **Copy STDIO MCP Cmd** or
+the source launcher's output. The examples below use an extracted preview in
+`/Users/you/Downloads`. Replace both paths for your machine. The database path
+must match the running desktop's server so the agent sees the same tasks.
+
+**Claude Code** accepts this JSON in the project's `.mcp.json`.
+
+```json
+{
+  "mcpServers": {
+    "taskdesk": {
+      "type": "stdio",
+      "command": "/Users/you/Downloads/TaskDesk-macOS-Preview/taskdesk-server",
+      "args": ["--stdio", "--db", "/Users/you/Library/Application Support/TaskDesk/taskdesk.db", "--subject", "agent-stdio"]
+    }
+  }
+}
+```
+
+**Codex** reads the following entry in `~/.codex/config.toml`.
+
+```toml
+[mcp_servers.taskdesk]
+command = "/Users/you/Downloads/TaskDesk-macOS-Preview/taskdesk-server"
+args = ["--stdio", "--db", "/Users/you/Library/Application Support/TaskDesk/taskdesk.db", "--subject", "agent-stdio"]
+```
+
+To register the same server with the Codex CLI, run the following.
+
+```sh
+codex mcp add taskdesk -- \
+  "/Users/you/Downloads/TaskDesk-macOS-Preview/taskdesk-server" \
+  --stdio --db "/Users/you/Library/Application Support/TaskDesk/taskdesk.db" \
+  --subject agent-stdio
+```
+
+See [Claude Code MCP setup](https://code.claude.com/docs/en/mcp) and
+[Codex MCP setup](https://developers.openai.com/codex/mcp/) for client details.
+
+### Streamable HTTP MCP
+
+For an HTTP-enabled MCP client, use the launcher's printed origin followed by
+`/mcp` and set `Authorization: Bearer agent-bot`. For example, initialize a
+connection against a server listening at `127.0.0.1:8787`. Substitute the
+actual port when using either launcher.
+
+```sh
+curl --fail-with-body http://127.0.0.1:8787/mcp \
+  -H 'Authorization: Bearer agent-bot' \
+  -H 'Accept: application/json, text/event-stream' \
+  -H 'Content-Type: application/json' \
+  --data '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"taskdesk-preview","version":"0.1.0"}}}'
+```
+
+## Verified preview capabilities
+
+- Create, update and delete tasks from the macOS desktop, including all form
+  controls, field-level validation, and two-step delete confirmation.
+- Share one SQLite database between REST, Streamable HTTP MCP and a separate
+  STDIO MCP process. The automated macOS end-to-end suite observed **0.23 s**
+  from a separate STDIO write to the corresponding SSE event in one run.
+- Resume SSE after a dropped connection and refresh when the cursor is out of date.
+- Replay a pending write with its original idempotency key after a lost response
+  and server restart. The desktop end-to-end suite checks that the replay returns
+  the original receipt without a duplicate write.
+- Keep unsaved edits through a revision conflict and keep the write-only audit note
+  out of saved drafts, responses and SQLite.
+
+## Repository layout
 
 ```
 taskdesk/
@@ -20,7 +132,7 @@ taskdesk/
 │   ├── app.mbt        # state, update, and the one event-loop tick
 │   ├── view.mbt       # top bar, list, full-widget form, recovery panels
 │   └── smoke.mbt      # --smoke: the same code driven without a window
-└── scripts/           # run.sh, verify_e2e.py, verify_desktop_e2e.py, drop_proxy.py
+└── scripts/           # source launcher, end-to-end checks and preview packaging
 ```
 
 `desktop/` is a separate module with its own workspace so the root workspace stays
@@ -31,7 +143,7 @@ sibling checkout is never written to:
 cd desktop && moon check --deny-warn --target native . && moon build --target native .
 ```
 
-## Run it
+## Run the HTTP server on its own
 
 ```sh
 cd server && moon build --deny-warn --target native && cd ..
@@ -124,30 +236,6 @@ Writes made by this process wake subscribers immediately. Writes made by an inde
 process land in the same SQLite file and are picked up by a 250 ms watermark probe, so every
 transport's writes reach every subscriber.
 
-## Connecting an external agent
-
-Streamable HTTP, for a client that can send a bearer token:
-
-```json
-{ "url": "http://127.0.0.1:8787/mcp", "headers": { "Authorization": "Bearer agent-bot" } }
-```
-
-STDIO, for Claude Desktop / Codex style configuration:
-
-```json
-{
-  "mcpServers": {
-    "taskdesk": {
-      "command": "/absolute/path/to/_build/native/debug/build/z23cc/taskdesk_server/cmd/main/main.exe",
-      "args": ["--stdio", "--db", "/absolute/path/to/taskdesk.db"]
-    }
-  }
-}
-```
-
-Point it at the same `--db` file the HTTP server uses; both processes write through WAL with
-`busy_timeout=5000` and a `BEGIN IMMEDIATE` transaction per write.
-
 ## The macOS desktop
 
 ```sh
@@ -191,17 +279,18 @@ something changed, so an idle stream costs a queue check and no rendering.
 
 ## Verify
 
+Run these commands from the repository root. The server suite adds Guard Malloc
+on macOS. The desktop suite and preview packaging require macOS.
+
 ```sh
-cd spec   && moon check --deny-warn --target native   && moon test --deny-warn --target native
-          && moon check --deny-warn --target js       && moon test --deny-warn --target js
-          && moon check --deny-warn --target wasm-gc  && moon test --deny-warn --target wasm-gc
-cd server && moon check --deny-warn --target native   && moon test --deny-warn --target native
-          && moon build --deny-warn --target native
-# `moon info` and `moon fmt` are scoped to `.`: unscoped they walk every workspace
-# member, which would reformat and rewrite `pkg.generated.mbti` in the sibling
-# `op_binding` and `nativebit` checkouts.
-cd desktop && moon info . && moon fmt . && moon check --deny-warn --target native .
-          && moon test --target native . && moon build --target native .
-python3 scripts/verify_e2e.py           # standard library only, no third-party packages
-python3 scripts/verify_desktop_e2e.py   # the desktop's 11 checks, real processes throughout
+python3 scripts/verify_e2e.py
+python3 scripts/verify_desktop_e2e.py
+bash scripts/package_macos_preview.sh --verify
 ```
+
+Packaging writes `_build/dist/TaskDesk-macOS-Preview/` and
+`_build/dist/TaskDesk-macOS-Preview.zip`. With `--verify`, it extracts the ZIP
+under `/tmp`, verifies the ad-hoc signature, probes `/ping` and `/tasks` on the
+bundled server and runs the bundled desktop's headless smoke test. [CI](.github/workflows/ci.yml)
+also checks and tests the shared spec on native, JavaScript and Wasm GC and builds
+the native server on Ubuntu and macOS.
