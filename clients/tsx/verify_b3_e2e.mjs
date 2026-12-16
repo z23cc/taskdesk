@@ -3,7 +3,10 @@
 // host and by the Web host against a real `taskdesk/server`, through the five
 // live scenarios.
 //
-//   node clients/tsx/verify_b3_e2e.mjs [--skip-build] [--only mac|web]
+//   node clients/tsx/verify_b3_e2e.mjs [--skip-build] [--only mac|web] [--browser chrome|webkit|all]
+//
+// Set PLAYWRIGHT_MODULE to the Playwright entry point and install its WebKit
+// build before running the default (both browsers).
 //
 // Each platform gets its own temporary SQLite database, a real HTTP server, the
 // drop proxy in front of it, and an independent `server --stdio` process as the
@@ -37,6 +40,7 @@ const option = (name) => {
   return at >= 0 ? args[at + 1] : undefined;
 };
 const only = option("--only");
+const browser = flag("--browser") ? option("--browser") : "all";
 
 function assert(condition, message) {
   if (!condition) throw new Error(typeof message === "function" ? message() : message);
@@ -142,12 +146,12 @@ class Proxy {
   get url() {
     return `http://127.0.0.1:${this.port}`;
   }
-  async admin(method, path, body) {
-    const response = await fetch(this.url + path, { method, body });
+  async admin(method, path, body, signal) {
+    const response = await fetch(this.url + path, { method, body, signal });
     return { status: response.status, text: await response.text() };
   }
-  async state() {
-    return JSON.parse((await this.admin("GET", "/__state")).text);
+  async state(signal) {
+    return JSON.parse((await this.admin("GET", "/__state", undefined, signal)).text);
   }
   stop() {
     this.process.kill("SIGTERM");
@@ -406,7 +410,7 @@ async function verifyMac(tmp) {
 
 function summarize(platform, seen, mcp, lost, after, env) {
   const s1 = seen.B3_S1;
-  // The macOS rig steps exactly once per wheel event; Chrome may present an
+  // The macOS rig steps exactly once per wheel event; browsers may present an
   // extra frame around the burst, never fewer than one per wheel.
   const framesOk = platform === "mac" ? s1.frames === 240 : s1.frames >= 240;
   assert(framesOk && s1.scroll_js_entries === 0, `${platform} S1 scroll: ${JSON.stringify(s1)}`);
@@ -477,9 +481,10 @@ function summarize(platform, seen, mcp, lost, after, env) {
     `${platform} S4 frozen write let the selection move: ${JSON.stringify(pinned)}`,
   );
 
+  const imeSource = platform === "webkit" ? " (synthetic composition events)" : "";
   const lines = [
     `${platform} S1: 100,000 rows, ${s1.frames} scroll frames with ${s1.scroll_js_entries} JS entries; click -> ${s1.click_action}(${s1.click_key}) with ${s1.click_js_entries} JS entry`,
-    `${platform} S2: MCP STDIO write reached the list in ${mcp[0].seenMs} ms (app-side ${s2.sync_ms} ms); discard_ime=${s2.discard_ime}; marked "${s2.marked_text}" kept; dirty draft (priority ${s2.draft_priority_after_sync}, title "${s2.draft_title_during_sync}") untouched`,
+    `${platform} S2${imeSource}: MCP STDIO write reached the list in ${mcp[0].seenMs} ms (app-side ${s2.sync_ms} ms); discard_ime=${s2.discard_ime}; marked "${s2.marked_text}" kept; dirty draft (priority ${s2.draft_priority_after_sync}, title "${s2.draft_title_during_sync}") untouched`,
     `${platform} S3: 422 ${s3.field_errors.join(", ")}; ${platform === "mac" ? `NBAX v5 invalid nodes=${s3.nbax_invalid_nodes} (${s3.nbax_invalid_role}, flags 0x${(s3.nbax_flags >>> 0).toString(16)})` : `aria-invalid on ${s3.aria_invalid}`}`,
     `${platform} S4: 409 Keep -> r${keep.revision} (audit note kept, hidden), 409 Reload -> "${reload.title}"; dropped reply frozen (click on ${pinned.clicked} refused, pane and form stay on ${pinned.task}), server SIGKILLed + restarted, replay -> r${after.row.revision}, receipts=${after.receipts.length}, change_log updates for the lost write=1, audit note absent from SQLite/WAL`,
   ];
@@ -493,6 +498,7 @@ function summarize(platform, seen, mcp, lost, after, env) {
 // -- main ----------------------------------------------------------------------
 
 async function main() {
+  assert(["chrome", "webkit", "all"].includes(browser), "--browser must be chrome, webkit or all");
   if (!flag("--skip-build")) build();
   const tmp = mkdtempSync(join(tmpdir(), "taskdesk-b3-"));
   const report = [];
@@ -500,7 +506,10 @@ async function main() {
     if (only !== "web") report.push(...(await verifyMac(tmp)));
     if (only !== "mac") {
       const { verifyWeb } = await import("./web/verify_web.mjs");
-      report.push(...(await verifyWeb(tmp, { stack, teardown, restartBehindProxy, lostWriteFacts, assertNoPlaintext, summarize, TSX, TOKEN, WEB_WASM })));
+      const harness = { stack, teardown, restartBehindProxy, lostWriteFacts, assertNoPlaintext, summarize, TSX, TOKEN, WEB_WASM };
+      for (const engine of browser === "all" ? ["chrome", "webkit"] : [browser]) {
+        report.push(...(await verifyWeb(tmp, harness, engine)));
+      }
     }
   } finally {
     rmSync(tmp, { recursive: true, force: true });

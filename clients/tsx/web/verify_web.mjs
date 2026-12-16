@@ -1,16 +1,17 @@
-// The Web half of verify_b3_e2e.mjs: the same scenarios as the macOS host,
-// in headless Chrome over CDP. Pointer, wheel, typing and IME go through
-// Chrome's real input pipeline (Input.*); field values set "through
-// assistive technology" go through the page's AX mirror, as a screen reader
-// would.
+// The Web half of verify_b3_e2e.mjs runs the live scenarios in Chrome and
+// Playwright WebKit. Field edits through assistive technology use the AX mirror.
 
 import { spawn } from "node:child_process";
 import { access } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 
 const CHROME = process.env.CHROME_PATH ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const BUDGET_MS = 1_000;
+const LIFECYCLE_COUNT = 1_000;
+const VIEWPORT = { width: 1200, height: 800 };
+const COMMAND_TIMEOUT_MS = 30_000;
 
 const HELPERS = `globalThis.__b3 = (() => {
   const mirror = document.querySelector("#mirror");
@@ -60,7 +61,7 @@ const LIFECYCLE_ROUNDS = `(async () => {
     .filter((entry) => entry.module === "host" && entry.kind === "function" && !entry.name.startsWith("nb_app_"))
     .map((entry) => entry.name);
   const peak = { handles: 0, nodes: 0 }, after_dispose = { handles: 0, nodes: 0 };
-  for (let round = 0; round < 100; round++) {
+  for (let round = 0; round < ${LIFECYCLE_COUNT}; round++) {
     const { default: app } = await import("/dist/app.bundle.js?round=" + round);
     const canvas = document.createElement("canvas");
     const shaper = createShaper(), renderer = createRenderer(canvas, shaper);
@@ -73,21 +74,110 @@ const LIFECYCLE_ROUNDS = `(async () => {
     peak.handles = Math.max(peak.handles, session.stat(6));
     peak.nodes = Math.max(peak.nodes, session.stat(7));
     session.dispose();
-    after_dispose.handles = Math.max(after_dispose.handles, session.stat(6));
-    after_dispose.nodes = Math.max(after_dispose.nodes, session.stat(7));
+    after_dispose.handles = session.stat(6);
+    after_dispose.nodes = session.stat(7);
+    if (after_dispose.handles !== 0 || after_dispose.nodes !== 0) {
+      throw new Error("round " + round + ": after dispose " + JSON.stringify(after_dispose));
+    }
   }
-  return { rounds: 100, peak, after_dispose };
+  return { rounds: ${LIFECYCLE_COUNT}, peak, after_dispose };
 })()`;
 
-export async function verifyWeb(tmp, h) {
+async function withChrome(tsx, exercise) {
   await access(CHROME).catch(() => {
     throw new Error(`Chrome not found at ${CHROME} (set CHROME_PATH)`);
   });
-  const nativebit = resolve(h.TSX, "../../../nativebit");
+  const nativebit = resolve(tsx, "../../../nativebit");
   const { withChromePage } = await import(pathToFileURL(join(nativebit, "scripts/chrome_page.mjs")));
+  let report;
+  await withChromePage(CHROME, async (call) => {
+    await call("Page.enable");
+    await call("Runtime.enable");
+    await call("Emulation.setDeviceMetricsOverride", { ...VIEWPORT, deviceScaleFactor: 1, mobile: false });
+    report = await exercise({
+      async ev(expression) {
+        const result = await call("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
+        if (result.exceptionDetails) {
+          throw new Error(`${expression.slice(0, 120)}: ${result.exceptionDetails.exception?.description ?? JSON.stringify(result.exceptionDetails)}`);
+        }
+        return result.result.value;
+      },
+      navigate: (url) => call("Page.navigate", { url }),
+      async click(x, y) {
+        for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) {
+          await call("Input.dispatchMouseEvent", { type, x, y, button: "left", buttons: type === "mousePressed" ? 1 : 0, clickCount: 1 });
+        }
+      },
+      wheel: (x, y) => call("Input.dispatchMouseEvent", { type: "mouseWheel", x, y, deltaX: 0, deltaY: 120 }),
+      async type(text) {
+        for (const ch of text) {
+          const code = /[a-z]/i.test(ch) ? "Key" + ch.toUpperCase() : /[0-9]/.test(ch) ? "Digit" + ch : ch === "-" ? "Minus" : "";
+          await call("Input.dispatchKeyEvent", { type: "keyDown", key: ch, code, text: ch, unmodifiedText: ch });
+          await call("Input.dispatchKeyEvent", { type: "keyUp", key: ch, code });
+        }
+      },
+      mark: (text) => call("Input.imeSetComposition", { text, selectionStart: text.length, selectionEnd: text.length }),
+      commit: (text) => call("Input.insertText", { text }),
+    });
+  }, COMMAND_TIMEOUT_MS);
+  return report;
+}
+
+async function withWebKit(exercise) {
+  const modulePath = process.env.PLAYWRIGHT_MODULE;
+  if (!modulePath) throw new Error("Set PLAYWRIGHT_MODULE to the installed Playwright entry point to run WebKit");
+  const { webkit } = await import(pathToFileURL(modulePath));
+  const browser = await webkit.launch({ timeout: COMMAND_TIMEOUT_MS });
+  // Playwright's page timeouts do not cover evaluate or raw input.
+  async function bounded(operation, pending) {
+    let timer;
+    try {
+      return await Promise.race([
+        pending,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`WebKit ${operation} timed out after ${COMMAND_TIMEOUT_MS} ms`)), COMMAND_TIMEOUT_MS);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  try {
+    const page = await bounded("newPage", browser.newPage({ viewport: VIEWPORT }));
+    page.on("pageerror", (error) => console.error("[webkit] page error:", error));
+    // Playwright WebKit has no IME composition command. Deliver composition
+    // events to the focused textarea used by the real host fallback.
+    function composition(types, text) {
+      return bounded(types.join("/"), page.evaluate(({ types, text }) => {
+        const target = document.activeElement;
+        if (!target?.matches("textarea[data-nb-ime]")) throw new Error("Expected the focused IME textarea");
+        for (const type of types) {
+          target.dispatchEvent(new CompositionEvent(type, { data: text, bubbles: true }));
+        }
+      }, { types, text }));
+    }
+    return await exercise({
+      ev: (expression) => bounded("evaluate", page.evaluate(expression)),
+      navigate: (url) => bounded("goto", page.goto(url, { waitUntil: "commit" })),
+      click: (x, y) => bounded("mouse.click", page.mouse.click(x, y)),
+      async wheel(x, y) {
+        await bounded("mouse.move", page.mouse.move(x, y));
+        await bounded("mouse.wheel", page.mouse.wheel(0, 120));
+      },
+      type: (text) => bounded("keyboard.type", page.keyboard.type(text)),
+      mark: (text) => composition(["compositionstart", "compositionupdate"], text),
+      commit: (text) => composition(["compositionend"], text),
+    });
+  } finally {
+    // Playwright force-kills the browser if graceful shutdown times out.
+    await browser.close();
+  }
+}
+
+export async function verifyWeb(tmp, h, browser) {
   let env, web;
   try {
-    env = await h.stack(tmp, "web");
+    env = await h.stack(tmp, browser);
     web = spawn(process.execPath, [join(h.TSX, "serve_web.mjs"), "--upstream", `127.0.0.1:${env.proxy.port}`, "--listen", "0", "--wasm", h.WEB_WASM], {
       env: { ...process.env, TASKDESK_TOKEN: h.TOKEN },
       stdio: ["ignore", "pipe", "inherit"],
@@ -101,33 +191,24 @@ export async function verifyWeb(tmp, h) {
       });
       web.once("exit", (code) => fail(new Error(`serve_web exited with ${code}`)));
     });
-    let report;
-    await withChromePage(CHROME, async (call) => {
-      report = await scenarios(call, url, env, tmp, h);
-    }, 30_000);
-    return report;
+    const exercise = (page) => scenarios(page, url, env, tmp, h, browser);
+    return await (browser === "chrome" ? withChrome(h.TSX, exercise) : withWebKit(exercise));
   } finally {
     web?.kill();
     await h.teardown(env);
   }
 }
 
-async function scenarios(call, url, env, tmp, h) {
+async function scenarios(page, url, env, tmp, h, browser) {
   const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
-  async function ev(expression) {
-    const result = await call("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
-    if (result.exceptionDetails) {
-      throw new Error(`${expression.slice(0, 120)}: ${result.exceptionDetails.exception?.description ?? JSON.stringify(result.exceptionDetails)}`);
-    }
-    return result.result.value;
-  }
+  const { ev } = page;
   async function wait(label, expression, timeout = 15_000) {
     const deadline = Date.now() + timeout;
     for (;;) {
       const value = await ev(expression);
       if (value) return value;
       if (Date.now() > deadline) {
-        throw new Error(`web: timed out waiting for ${label}: ${JSON.stringify(await ev("__taskdesk.state()"))}`);
+        throw new Error(`web: timed out waiting for ${label}: ${JSON.stringify(await ev("globalThis.__taskdesk?.state()"))}`);
       }
       await sleep(20);
     }
@@ -137,9 +218,7 @@ async function scenarios(call, url, env, tmp, h) {
   const field = (pointer) => ev(`__taskdesk.wasm.td_field(${JSON.stringify(pointer)})`);
   const frames = (n = 1) => ev(`(async () => { for (let i = 0; i < ${n}; i++) await __b3.frame(); return true; })()`);
   async function mouse(x, y) {
-    for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) {
-      await call("Input.dispatchMouseEvent", { type, x, y, button: "left", buttons: type === "mousePressed" ? 1 : 0, clickCount: 1 });
-    }
+    await page.click(x, y);
     await frames(2);
   }
   // Waits for the target to be published: a status effect shows its buttons
@@ -150,11 +229,7 @@ async function scenarios(call, url, env, tmp, h) {
   }
   // Plain keystrokes (a secret field takes keys, not IME text).
   async function typeKeys(text) {
-    for (const ch of text) {
-      const code = /[a-z]/i.test(ch) ? "Key" + ch.toUpperCase() : /[0-9]/.test(ch) ? "Digit" + ch : ch === "-" ? "Minus" : "";
-      await call("Input.dispatchKeyEvent", { type: "keyDown", key: ch, code, text: ch, unmodifiedText: ch });
-      await call("Input.dispatchKeyEvent", { type: "keyUp", key: ch, code });
-    }
+    await page.type(text);
     await frames(2);
   }
   const press = (label) => click(`__b3.button(${JSON.stringify(label)})`);
@@ -194,18 +269,29 @@ async function scenarios(call, url, env, tmp, h) {
     return entry;
   }
 
-  await call("Page.enable");
-  await call("Runtime.enable");
-  await call("Emulation.setDeviceMetricsOverride", { width: 1200, height: 800, deviceScaleFactor: 1, mobile: false });
   if ((await env.proxy.admin("POST", "/__hold_list")).status !== 200) {
     throw new Error("web C0: could not hold the first list request");
   }
-  await call("Page.navigate", { url });
+  await page.navigate(url);
   await wait("the page", `document.documentElement.dataset.ready === "1"`, 30_000);
   await ev(HELPERS);
   await wait("the live link with a list request in flight", `__taskdesk.state().link === "live" &&
     __taskdesk.wasm.td_l_request_count() === 1`);
-  if (!(await env.proxy.state()).list_held) throw new Error("web C0: the list request did not reach the proxy");
+  // The Wasm queue can be visible before the request reaches the proxy.
+  const listDeadline = AbortSignal.timeout(5_000);
+  let proxyState = null;
+  try {
+    do {
+      proxyState = await env.proxy.state(listDeadline);
+      if (proxyState.list_held) break;
+      await delay(20, undefined, { signal: listDeadline });
+    } while (!listDeadline.aborted);
+  } catch (error) {
+    if (!listDeadline.aborted) throw error;
+  }
+  if (!proxyState?.list_held) {
+    throw new Error(`web C0: the list request did not reach the proxy within 5 s (last proxy state: ${JSON.stringify(proxyState)})`);
+  }
   await frames(2);
   const held = await ev(`(async () => {
     const before = __taskdesk.rafCount;
@@ -236,10 +322,10 @@ async function scenarios(call, url, env, tmp, h) {
   const nonce = String(Date.now() % 1_000_000);
   const seen = {};
   seen.B3_C0_LIST_WAIT = { wire_raf_delta: held.raf_delta, backoff_raf_delta: backoff.raf_delta, retry_loaded: true };
-  console.log(`[web] B3_C0_LIST_WAIT ${JSON.stringify(seen.B3_C0_LIST_WAIT)}`);
+  console.log(`[${browser}] B3_C0_LIST_WAIT ${JSON.stringify(seen.B3_C0_LIST_WAIT)}`);
   const ready = await state();
   seen.B3_READY = { rows: ready.rows.length, list_h: ready.list_h, nonce };
-  console.log(`[web] B3_READY ${JSON.stringify(seen.B3_READY)}`);
+  console.log(`[${browser}] B3_READY ${JSON.stringify(seen.B3_READY)}`);
 
   const idle = `__taskdesk.wasm.td_busy() === 0 && __taskdesk.state().link === "live" &&
     !document.activeElement?.matches("input, textarea, [contenteditable]")`;
@@ -252,7 +338,7 @@ async function scenarios(call, url, env, tmp, h) {
     await new Promise((resolve) => setTimeout(resolve, 300));
     return { idle_before: idleBefore, idle_after: ${idle}, raf_delta: __taskdesk.rafCount - before };
   })()`);
-  console.log(`[web] B3_C0_IDLE ${JSON.stringify(seen.B3_C0_IDLE)}`);
+  console.log(`[${browser}] B3_C0_IDLE ${JSON.stringify(seen.B3_C0_IDLE)}`);
   if (!seen.B3_C0_IDLE.idle_before || !seen.B3_C0_IDLE.idle_after || seen.B3_C0_IDLE.raf_delta !== 0) {
     throw new Error(`web C0 idle: ${JSON.stringify(seen.B3_C0_IDLE)}`);
   }
@@ -264,7 +350,7 @@ async function scenarios(call, url, env, tmp, h) {
   const list = await ev(`__b3.centre(__b3.list())`);
   const before = await ev(`({ entries: __taskdesk.appJsCalls, frames: __taskdesk.stat(0), statEntries: __taskdesk.stat(5) })`);
   for (let i = 0; i < 240; i++) {
-    await call("Input.dispatchMouseEvent", { type: "mouseWheel", x: list.x, y: list.y, deltaX: 0, deltaY: 120 });
+    await page.wheel(list.x, list.y);
     await frames(1);
   }
   await frames(2);
@@ -293,7 +379,7 @@ async function scenarios(call, url, env, tmp, h) {
     selected_key: clicked.selected,
     click_js_entries: clicked.entries - clickBefore.entries,
   };
-  console.log(`[web] B3_S1 ${JSON.stringify(seen.B3_S1)}`);
+  console.log(`[${browser}] B3_S1 ${JSON.stringify(seen.B3_S1)}`);
   if (seen.B3_S1.selected_key !== seen.B3_S1.click_key) throw new Error("web S1: the list selected another row");
   await press("Live tasks");
   await wait("the live rows", `(() => { const s = __taskdesk.state(); return !s.stress && __b3.options().length === s.rows.length && __b3.options()[0]?.getAttribute("aria-setsize") === String(s.rows.length); })()`);
@@ -353,7 +439,7 @@ async function scenarios(call, url, env, tmp, h) {
     return s.selected === ${JSON.stringify(nextKey)} && s.form.task === "";
   })()`);
   seen.B3_C0_EMPTY_EDITS = { from: cleanKey, to: nextKey, clean: true };
-  console.log(`[web] B3_C0_EMPTY_EDITS ${JSON.stringify(seen.B3_C0_EMPTY_EDITS)}`);
+  console.log(`[${browser}] B3_C0_EMPTY_EDITS ${JSON.stringify(seen.B3_C0_EMPTY_EDITS)}`);
 
   await wait("no pending network work before Save Task", `__taskdesk.wasm.td_busy() === 0`);
   const forwarded = (await env.proxy.state()).forwarded;
@@ -379,7 +465,7 @@ async function scenarios(call, url, env, tmp, h) {
   const dispatchError = await ev(`__taskdesk.stat(8)`);
   if (dispatchError !== 0) throw new Error(`web C0: a dispatch failed (${dispatchError})`);
   seen.B3_C0_STRESS = { clean_key: cleanKey, pane, forwarded_delta: forwardedDelta, refused_key: refusedKey, draft_kept: true, dispatch_error: dispatchError };
-  console.log(`[web] B3_C0_STRESS ${JSON.stringify(seen.B3_C0_STRESS)}`);
+  console.log(`[${browser}] B3_C0_STRESS ${JSON.stringify(seen.B3_C0_STRESS)}`);
   await leaveStress();
 
   // (2) Chinese IME composition held across an external MCP write.
@@ -389,7 +475,7 @@ async function scenarios(call, url, env, tmp, h) {
   await wait("the priority edit", `__taskdesk.formStatus().dirty && __taskdesk.wasm.td_field("/priority") === "4"`, 5_000);
   await click(`__b3.fieldAfter("Title")`);
   const marked = "ren wu";
-  await call("Input.imeSetComposition", { text: marked, selectionStart: marked.length, selectionEnd: marked.length });
+  await page.mark(marked);
   await frames(2);
   const composing = await wait("the composition", `__b3.fieldAfter("Title").textContent.includes(${JSON.stringify(marked)}) && __b3.fieldAfter("Title").textContent`, 5_000);
   const dirtyBefore = (await status()).dirty;
@@ -404,7 +490,7 @@ async function scenarios(call, url, env, tmp, h) {
   if (!kept || discards !== 0 || draftTitle !== "B3 IME target" || draftPriority !== "4" || !dirtyBefore || !(await status()).dirty) {
     throw new Error(`web S2: kept=${kept} (${composing} -> ${markedAfter}) discards=${discards} title=${draftTitle} priority=${draftPriority} dirty_before=${dirtyBefore}`);
   }
-  await call("Input.insertText", { text: "任务" });
+  await page.commit("任务");
   await frames(2);
   await wait("the committed text", `__taskdesk.formStatus().dirty && __taskdesk.wasm.td_field("/title").includes("任务")`, 5_000);
   seen.B3_S2 = {
@@ -419,7 +505,7 @@ async function scenarios(call, url, env, tmp, h) {
     committed_title: await field("/title"),
     remote_title: remote,
   };
-  console.log(`[web] B3_S2 ${JSON.stringify(seen.B3_S2)}`);
+  console.log(`[${browser}] B3_S2 ${JSON.stringify(seen.B3_S2)}`);
 
   // (4a) 409: Keep my draft (the audit note survives), then Reload.
   const conflictSecret = `audit-conflict-${nonce}`;
@@ -445,7 +531,7 @@ async function scenarios(call, url, env, tmp, h) {
     secret_kept_through_conflict: keptSecret,
     secret_hidden: hiddenKeep,
   };
-  console.log(`[web] B3_409_KEEP ${JSON.stringify(seen.B3_409_KEEP)}`);
+  console.log(`[${browser}] B3_409_KEEP ${JSON.stringify(seen.B3_409_KEEP)}`);
   // The local edit comes first: an untouched form follows the MCP write
   // instead of conflicting with it.
   const reloadSource = `MCP reload source ${nonce}`;
@@ -459,7 +545,7 @@ async function scenarios(call, url, env, tmp, h) {
   await wait("the reload", `(() => { const s = __taskdesk.formStatus(); return !s.has_conflict && !s.dirty && __taskdesk.wasm.td_field("/title") === ${JSON.stringify(reloadSource)}; })()`);
   await wait("the title widget", `__b3.fieldAfter("Title").textContent === ${JSON.stringify(reloadSource)}`, 5_000);
   seen.B3_409_RELOAD = { task: imeTask, title: await field("/title"), base_revision: await field("/expected_revision") };
-  console.log(`[web] B3_409_RELOAD ${JSON.stringify(seen.B3_409_RELOAD)}`);
+  console.log(`[${browser}] B3_409_RELOAD ${JSON.stringify(seen.B3_409_RELOAD)}`);
 
   // (3) Cross-field 422: the check box, and only it, is aria-invalid.
   const reviewTask = await select("B3 Review target");
@@ -479,7 +565,7 @@ async function scenarios(call, url, env, tmp, h) {
     field_errors: (await status()).field_errors,
     aria_invalid: `${invalid.length} node (role=${invalid[0].role})`,
   };
-  console.log(`[web] B3_S3 ${JSON.stringify(seen.B3_S3)}`);
+  console.log(`[${browser}] B3_S3 ${JSON.stringify(seen.B3_S3)}`);
 
   // (4b) A committed write whose reply is lost, SIGKILL, restart, replay.
   const dropTask = await select("B3 Drop target");
@@ -524,12 +610,12 @@ async function scenarios(call, url, env, tmp, h) {
     throw new Error(`web: a frozen write let the selection move: ${JSON.stringify(pinned)}`);
   }
   seen.B3_S4_PINNED = pinned;
-  console.log(`[web] B3_S4_PINNED ${JSON.stringify(pinned)}`);
+  console.log(`[${browser}] B3_S4_PINNED ${JSON.stringify(pinned)}`);
   const lost = h.lostWriteFacts(env.db, dropTask);
   lost.proxy = await env.proxy.state();
   seen.B3_AWAIT_RESTART = { task: dropTask, frozen_key_masked: (await status()).frozen_key, secret_hidden: hiddenDrop };
-  console.log(`[web] B3_AWAIT_RESTART ${JSON.stringify(seen.B3_AWAIT_RESTART)}`);
-  await h.restartBehindProxy(env, tmp, "web");
+  console.log(`[${browser}] B3_AWAIT_RESTART ${JSON.stringify(seen.B3_AWAIT_RESTART)}`);
+  await h.restartBehindProxy(env, tmp, browser);
   await wait("the change stream to come back", `__taskdesk.state().link === "live"`, 60_000);
   await press("Replay Same Key");
   await wait("the replay", `(() => { const s = __taskdesk.formStatus(); return !__taskdesk.state().form.has_frozen && !s.in_flight && !s.dirty; })()`, 30_000);
@@ -540,14 +626,14 @@ async function scenarios(call, url, env, tmp, h) {
     revision_after: (await rowById(dropTask)).revision,
     secret_has_value: (await status()).secret_has_value,
   };
-  console.log(`[web] B3_S4_REPLAYED ${JSON.stringify(seen.B3_S4_REPLAYED)}`);
+  console.log(`[${browser}] B3_S4_REPLAYED ${JSON.stringify(seen.B3_S4_REPLAYED)}`);
 
   // (5) The 16 ms / 32 MiB limits belong to QuickJS (macOS). The browser's
-  // half: 100 instances of the same module and bundle, each mounted,
+  // half: 1,000 instances of the same module and bundle, each mounted,
   // stepped and disposed, leave no live handle or scene node behind.
   seen.B3_S5 = await ev(LIFECYCLE_ROUNDS);
-  console.log(`[web] B3_S5 ${JSON.stringify(seen.B3_S5)}`);
-  if (seen.B3_S5.after_dispose.handles !== 0 || seen.B3_S5.after_dispose.nodes !== 0 || seen.B3_S5.peak.handles === 0) {
+  console.log(`[${browser}] B3_S5 ${JSON.stringify(seen.B3_S5)}`);
+  if (seen.B3_S5.peak.handles === 0) {
     throw new Error(`web S5: ${JSON.stringify(seen.B3_S5)}`);
   }
 
@@ -555,7 +641,7 @@ async function scenarios(call, url, env, tmp, h) {
   for (const secret of [conflictSecret, dropSecret]) await hidden(secret);
   h.assertNoPlaintext(env.db, [conflictSecret, dropSecret]);
   const afterFacts = h.lostWriteFacts(env.db, dropTask);
-  const report = h.summarize("web", seen, mcp, lost, afterFacts, env);
+  const report = h.summarize(browser, seen, mcp, lost, afterFacts, env);
   if (mcp[0].seenMs >= BUDGET_MS) throw new Error(`web S2: SSE took ${mcp[0].seenMs} ms`);
   return report;
 }
