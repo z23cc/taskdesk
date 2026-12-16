@@ -1,42 +1,13 @@
 ///|
-/// Strict verification needs a registered app, because `suggested_ops` and
-/// `reconcile_ops` are checked against the names the app actually exposes.
-/// The handlers are never invoked here.
-fn verify_app() -> @wb.App[Unit] {
-  let app : @wb.App[Unit] = @wb.App::new()
-  let read = @wb.Policy::require_scopes(["tasks:read"])
-  let write = @wb.Policy::require_scopes(["tasks:write"])
-  app.add(
-    @wb.bind(tasks_list_spec(), read, (_cap, _input) => {
-      raise TaskError::StorageUnavailable
-    }),
-  )
-  app.add(
-    @wb.bind(tasks_get_spec(), read, (_cap, _input) => {
-      raise TaskError::StorageUnavailable
-    }),
-  )
-  app.add(
-    @wb.bind(tasks_create_spec(), write, (_cap, _input) => {
-      raise TaskError::StorageUnavailable
-    }),
-  )
-  app.add(
-    @wb.bind(tasks_update_spec(), write, (_cap, _input) => {
-      raise TaskError::StorageUnavailable
-    }),
-  )
-  app.add(
-    @wb.bind(tasks_delete_spec(), write, (_cap, _input) => {
-      raise TaskError::StorageUnavailable
-    }),
-  )
-  app
+test "the five task ops pass strict verification on every target" {
+  assert_eq(contract_app().verify(strict=true), [])
 }
 
 ///|
-test "the five task ops pass strict verification on every target" {
-  assert_eq(verify_app().verify(strict=true), [])
+test "both optimistic-lock writes publish /expected_revision as their revision pointer" {
+  assert_eq(tasks_update_spec().revision_pointer, Some("/expected_revision"))
+  assert_eq(tasks_delete_spec().revision_pointer, Some("/expected_revision"))
+  assert_eq(tasks_create_spec().revision_pointer, None)
 }
 
 ///|

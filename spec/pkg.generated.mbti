@@ -4,12 +4,20 @@ package "z23cc/taskdesk_api_spec"
 import {
   "moonbitlang/core/debug",
   "moonbitlang/core/json",
+  "z23cc/webbit/core",
+  "z23cc/webbit/http",
   "z23cc/webbit/schema",
   "z23cc/webbit/spec",
 }
 
 // Values
 pub fn audit_note_schema() -> @schema.Schema[String]
+
+pub fn contract_app() -> @core.App[Unit]
+
+pub fn contract_discovery_config() -> @http.DiscoveryConfig
+
+pub fn contract_principal() -> @core.Principal
 
 pub fn task_create_input_schema() -> @schema.Schema[TaskCreateInput]
 

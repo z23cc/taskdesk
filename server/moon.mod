@@ -10,7 +10,7 @@ description = "Persistent SQLite TaskDesk service: HTTP + Streamable HTTP MCP + 
 
 import {
   "z23cc/taskdesk_api_spec@0.1.0",
-  "z23cc/webbit@0.5.0",
-  "z23cc/webbit_native@0.5.0",
+  "z23cc/webbit@0.6.0",
+  "z23cc/webbit_native@0.6.0",
   "moonbitlang/async@0.22.11",
 }

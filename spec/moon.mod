@@ -7,5 +7,5 @@ license = "Apache-2.0"
 description = "Shared three-target TaskDesk contract: DTOs, faults, and the five task OpSpecs"
 
 import {
-  "z23cc/webbit@0.5.0",
+  "z23cc/webbit@0.6.0",
 }

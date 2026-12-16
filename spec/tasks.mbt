@@ -587,6 +587,7 @@ pub fn tasks_update_spec() -> @wb.OpSpec[TaskUpdateInput, TaskItem, TaskError] {
       StorageUnavailable,
     ],
     reconcile_ops=["tasks_get", "tasks_list"],
+    revision_pointer="/expected_revision",
   )
 }
 
@@ -615,5 +616,63 @@ pub fn tasks_delete_spec() -> @wb.OpSpec[
       StorageUnavailable,
     ],
     reconcile_ops=["tasks_get", "tasks_list"],
+    revision_pointer="/expected_revision",
+  )
+}
+
+///|
+/// The five operations registered under the same scope split the server uses
+/// (`tasks:read` / `tasks:write`). The handlers are never invoked: this app
+/// exists for strict verification and for exporting the `Contract IR`, both of
+/// which only need the registry.
+pub fn contract_app() -> @wb.App[Unit] {
+  let app : @wb.App[Unit] = @wb.App::new()
+  let read = @wb.Policy::require_scopes(["tasks:read"])
+  let write = @wb.Policy::require_scopes(["tasks:write"])
+  app.add(
+    @wb.bind(tasks_list_spec(), read, (_cap, _input) => {
+      raise TaskError::StorageUnavailable
+    }),
+  )
+  app.add(
+    @wb.bind(tasks_get_spec(), read, (_cap, _input) => {
+      raise TaskError::StorageUnavailable
+    }),
+  )
+  app.add(
+    @wb.bind(tasks_create_spec(), write, (_cap, _input) => {
+      raise TaskError::StorageUnavailable
+    }),
+  )
+  app.add(
+    @wb.bind(tasks_update_spec(), write, (_cap, _input) => {
+      raise TaskError::StorageUnavailable
+    }),
+  )
+  app.add(
+    @wb.bind(tasks_delete_spec(), write, (_cap, _input) => {
+      raise TaskError::StorageUnavailable
+    }),
+  )
+  app
+}
+
+///|
+/// Discovery is filtered by `Access`, so an anonymous export would silently drop
+/// every operation. This principal holds every scope `contract_app` declares.
+pub fn contract_principal() -> @wb.Principal {
+  @wb.Principal::from_stdio_launcher(
+    subject="contract-ir-exporter",
+    tenant="local",
+    scopes=["tasks:read", "tasks:write"],
+  )
+}
+
+///|
+pub fn contract_discovery_config() -> @wb.DiscoveryConfig {
+  @wb.DiscoveryConfig::new(
+    title="TaskDesk",
+    version="0.1.0",
+    description="Persistent SQLite task desk for humans and agents: REST, Streamable HTTP MCP, STDIO MCP and a cross-process SSE change stream.",
   )
 }

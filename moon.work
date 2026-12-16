@@ -1,4 +1,6 @@
 members = [
   "./spec",
   "./server",
+  "../webbit/packages/webbit",
+  "../webbit/packages/webbit-native",
 ]

@@ -12,5 +12,5 @@ import {
   "z23cc/taskdesk_api_spec@0.1.0",
   "z23cc/op_binding@0.1.0",
   "z23cc/nativebit@0.1.0",
-  "z23cc/webbit@0.5.0",
+  "z23cc/webbit@0.6.0",
 }
