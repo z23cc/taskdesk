@@ -159,10 +159,15 @@ jobs:
         working-directory: taskdesk
         run: node clients/tsx/verify_b3_e2e.mjs --skip-build
 
-      - name: Gate TSX host startup (first frame < 250 ms, QuickJS init p50 < 1 ms)
+      # Headless gate only (recorder window, no NSWindow/Metal). The windowed
+      # cold-start gate (< 250 ms, real window) needs a GUI session: nativebit's
+      # own macos-host job opens no windows (its windowed W0 bench is the
+      # local-only `run_bench.py --mode live`), so run it locally with
+      # `node clients/tsx/verify_b4_startup.mjs` (no flag).
+      - name: Gate TSX host startup, headless (first frame < 250 ms, QuickJS init p50 < 1 ms)
         if: runner.os == 'macOS'
         working-directory: taskdesk
-        run: node clients/tsx/verify_b4_startup.mjs
+        run: node clients/tsx/verify_b4_startup.mjs --headless-only
 
       - name: Package and cold-smoke the macOS preview
         if: runner.os == 'macOS'
