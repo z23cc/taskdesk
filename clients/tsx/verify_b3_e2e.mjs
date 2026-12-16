@@ -481,9 +481,10 @@ function summarize(platform, seen, mcp, lost, after, env) {
     `${platform} S4 frozen write let the selection move: ${JSON.stringify(pinned)}`,
   );
 
+  const imeSource = platform === "webkit" ? " (synthetic composition events)" : "";
   const lines = [
     `${platform} S1: 100,000 rows, ${s1.frames} scroll frames with ${s1.scroll_js_entries} JS entries; click -> ${s1.click_action}(${s1.click_key}) with ${s1.click_js_entries} JS entry`,
-    `${platform} S2: MCP STDIO write reached the list in ${mcp[0].seenMs} ms (app-side ${s2.sync_ms} ms); discard_ime=${s2.discard_ime}; marked "${s2.marked_text}" kept; dirty draft (priority ${s2.draft_priority_after_sync}, title "${s2.draft_title_during_sync}") untouched`,
+    `${platform} S2${imeSource}: MCP STDIO write reached the list in ${mcp[0].seenMs} ms (app-side ${s2.sync_ms} ms); discard_ime=${s2.discard_ime}; marked "${s2.marked_text}" kept; dirty draft (priority ${s2.draft_priority_after_sync}, title "${s2.draft_title_during_sync}") untouched`,
     `${platform} S3: 422 ${s3.field_errors.join(", ")}; ${platform === "mac" ? `NBAX v5 invalid nodes=${s3.nbax_invalid_nodes} (${s3.nbax_invalid_role}, flags 0x${(s3.nbax_flags >>> 0).toString(16)})` : `aria-invalid on ${s3.aria_invalid}`}`,
     `${platform} S4: 409 Keep -> r${keep.revision} (audit note kept, hidden), 409 Reload -> "${reload.title}"; dropped reply frozen (click on ${pinned.clicked} refused, pane and form stay on ${pinned.task}), server SIGKILLed + restarted, replay -> r${after.row.revision}, receipts=${after.receipts.length}, change_log updates for the lost write=1, audit note absent from SQLite/WAL`,
   ];

@@ -10,6 +10,7 @@ const CHROME = process.env.CHROME_PATH ?? "/Applications/Google Chrome.app/Conte
 const BUDGET_MS = 1_000;
 const LIFECYCLE_COUNT = 1_000;
 const VIEWPORT = { width: 1200, height: 800 };
+const COMMAND_TIMEOUT_MS = 30_000;
 
 const HELPERS = `globalThis.__b3 = (() => {
   const mirror = document.querySelector("#mirror");
@@ -117,7 +118,7 @@ async function withChrome(tsx, exercise) {
       mark: (text) => call("Input.imeSetComposition", { text, selectionStart: text.length, selectionEnd: text.length }),
       commit: (text) => call("Input.insertText", { text }),
     });
-  }, 30_000);
+  }, COMMAND_TIMEOUT_MS);
   return report;
 }
 
@@ -125,34 +126,49 @@ async function withWebKit(exercise) {
   const modulePath = process.env.PLAYWRIGHT_MODULE;
   if (!modulePath) throw new Error("Set PLAYWRIGHT_MODULE to the installed Playwright entry point to run WebKit");
   const { webkit } = await import(pathToFileURL(modulePath));
-  const browser = await webkit.launch();
+  const browser = await webkit.launch({ timeout: COMMAND_TIMEOUT_MS });
+  // Playwright's page timeouts do not cover evaluate or raw input.
+  async function bounded(operation, pending) {
+    let timer;
+    try {
+      return await Promise.race([
+        pending,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`WebKit ${operation} timed out after ${COMMAND_TIMEOUT_MS} ms`)), COMMAND_TIMEOUT_MS);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
   try {
-    const page = await browser.newPage({ viewport: VIEWPORT });
+    const page = await bounded("newPage", browser.newPage({ viewport: VIEWPORT }));
     page.on("pageerror", (error) => console.error("[webkit] page error:", error));
     // Playwright WebKit has no IME composition command. Deliver composition
     // events to the focused textarea used by the real host fallback.
     function composition(types, text) {
-      return page.evaluate(({ types, text }) => {
+      return bounded(types.join("/"), page.evaluate(({ types, text }) => {
         const target = document.activeElement;
         if (!target?.matches("textarea[data-nb-ime]")) throw new Error("Expected the focused IME textarea");
         for (const type of types) {
           target.dispatchEvent(new CompositionEvent(type, { data: text, bubbles: true }));
         }
-      }, { types, text });
+      }, { types, text }));
     }
     return await exercise({
-      ev: (expression) => page.evaluate(expression),
-      navigate: (url) => page.goto(url, { waitUntil: "commit" }),
-      click: (x, y) => page.mouse.click(x, y),
+      ev: (expression) => bounded("evaluate", page.evaluate(expression)),
+      navigate: (url) => bounded("goto", page.goto(url, { waitUntil: "commit" })),
+      click: (x, y) => bounded("mouse.click", page.mouse.click(x, y)),
       async wheel(x, y) {
-        await page.mouse.move(x, y);
-        await page.mouse.wheel(0, 120);
+        await bounded("mouse.move", page.mouse.move(x, y));
+        await bounded("mouse.wheel", page.mouse.wheel(0, 120));
       },
-      type: (text) => page.keyboard.type(text),
+      type: (text) => bounded("keyboard.type", page.keyboard.type(text)),
       mark: (text) => composition(["compositionstart", "compositionupdate"], text),
       commit: (text) => composition(["compositionend"], text),
     });
   } finally {
+    // Playwright force-kills the browser if graceful shutdown times out.
     await browser.close();
   }
 }

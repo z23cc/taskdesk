@@ -163,6 +163,7 @@ jobs:
 
       - name: Verify the TSX slice end to end (macOS host, Chrome and WebKit)
         if: runner.os == 'macOS'
+        timeout-minutes: 10
         working-directory: taskdesk
         run: node clients/tsx/verify_b3_e2e.mjs --skip-build
 
