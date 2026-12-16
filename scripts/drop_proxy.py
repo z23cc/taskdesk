@@ -20,6 +20,8 @@ Admin surface (same port, so a client needs one base URL):
     POST /__open_gate   open the gate
     POST /__upstream    re-point upstream; body is `host:port`
     GET  /__state       a JSON snapshot, for debugging
+    POST /__hold_list   hold the next GET /tasks until released
+    POST /__fail_list   release the held GET /tasks with HTTP 503
 
 The gate is how the harness tells the desktop "the server has been killed,
 restarted and written to; go ahead and replay". Arming a drop closes it, so the
@@ -48,6 +50,9 @@ class Control:
         self.gate_open = True
         self.dropped = 0
         self.forwarded = 0
+        self.list_armed = False
+        self.list_held = False
+        self.list_release = threading.Event()
 
     def arm_drop(self):
         with self.lock:
@@ -64,6 +69,24 @@ class Control:
             self.drop_armed = False
             self.dropped += 1
             return True
+
+    def arm_list(self):
+        with self.lock:
+            self.list_release.clear()
+            self.list_armed = True
+
+    def claim_list(self):
+        with self.lock:
+            if not self.list_armed:
+                return False
+            self.list_armed = False
+            self.list_held = True
+            return True
+
+    def release_list(self):
+        with self.lock:
+            self.list_held = False
+            self.list_release.set()
 
     def open_gate(self):
         with self.lock:
@@ -93,6 +116,7 @@ class Control:
                 "gate_open": self.gate_open,
                 "dropped": self.dropped,
                 "forwarded": self.forwarded,
+                "list_held": self.list_held,
             }
 
 
@@ -168,6 +192,10 @@ class ProxyHandler(socketserver.StreamRequestHandler):
         length = headers.get("content-length")
         if length and length.isdigit():
             body = self.rfile.read(int(length))
+        if method == "GET" and path.split("?", 1)[0] == "/tasks" and self.control.claim_list():
+            self.control.list_release.wait(15)
+            reply(self.wfile, 503, "Service Unavailable", b"retry the list\n")
+            return
         self.relay(method, raw, body)
 
     def admin(self, method, path, headers):
@@ -178,6 +206,12 @@ class ProxyHandler(socketserver.StreamRequestHandler):
         elif route == "/__open_gate" and method == "POST":
             self.control.open_gate()
             reply(self.wfile, 200, "OK", b"open\n")
+        elif route == "/__hold_list" and method == "POST":
+            self.control.arm_list()
+            reply(self.wfile, 200, "OK", b"armed\n")
+        elif route == "/__fail_list" and method == "POST":
+            self.control.release_list()
+            reply(self.wfile, 200, "OK", b"released\n")
         elif route == "/__gate" and method == "GET":
             if self.control.is_gate_open():
                 reply(self.wfile, 200, "OK", b"open\n")

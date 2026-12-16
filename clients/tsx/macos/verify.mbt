@@ -109,11 +109,50 @@ fn say(tag : String, body : Json) -> Unit {
 
 ///|
 fn Rig::step(self : Rig) -> Unit {
-  // The GUI loop's turn: drain input, then tick, then present.
+  self.turn() |> ignore
+}
+
+///|
+fn Rig::turn(self : Rig) -> Int32 {
   self.app.turn(() => self.mac.step(self.shaper) |> ignore, () => {
     self.mac.needs_frame()
   })
-  |> ignore
+}
+
+///|
+fn Rig::wait_recovery_turn(
+  self : Rig,
+  label : String,
+  timeout_ms : UInt64,
+  ready : () -> Bool,
+  buttons : Array[String],
+) -> Unit raise {
+  guard !ready() else {
+    fail("\{label} was already set before observing its turn")
+  }
+  guard self.find_text("Save Task") is Some(save) else {
+    fail("Save Task is missing before the \{label} check")
+  }
+  self.click(save)
+  let deadline = now_ms() + timeout_ms
+  let mut steps = 0
+  while !ready() {
+    if now_ms() >= deadline {
+      fail("timed out waiting for \{label}: \{self.app.ctl.state_json()}")
+    }
+    steps = self.turn()
+  }
+  guard steps == 2 &&
+    buttons
+    .iter()
+    .all(button => {
+      self.find_text(button) is Some(node) && node.presented_rect.h > 0.0
+    }) else {
+    fail(
+      "\{label} took \{steps} steps or did not present its recovery buttons in that turn",
+    )
+  }
+  say("B3_C0_RECOVERY", { "status": label, "steps": steps.to_double() })
 }
 
 ///|
@@ -510,6 +549,35 @@ fn Rig::scenario_idle_and_stress(self : Rig) -> Unit raise {
 
   let clean = self.row("B3 IME target")
   self.select(clean.id)
+  // The click referred to a row from an earlier list snapshot.
+  let vanished = "tsk_vanished"
+  self.app.ctl.on_selected(vanished)
+  self.wait("the pane for a vanished row", 5_000UL, () => {
+    self.app.ctl.forms().task_of(self.edit_form()) == "" &&
+    self.find_text("\{vanished} · no task to edit") is Some(_)
+  })
+  let errors = self.app.host.bundle_errors()
+  let logged_save = self.app.bundle.log.length()
+  self.press("Save Task")
+  guard self.app.bundle.log.get(logged_save) is Some(saved) &&
+    saved.action == "submit_edit" &&
+    saved.rc == 0 &&
+    self.app.host.bundle_errors() == errors &&
+    !self.app.bridge_pool.active() &&
+    !self.status().in_flight else {
+    fail(
+      "Save Task on a vanished row must succeed without a write or dispatch error",
+    )
+  }
+  say("B3_C0_VANISHED", {
+    "key": vanished,
+    "save_rc": 0.0,
+    "bundle_errors": errors.0.to_double(),
+  })
+
+  // Move to a different script selection before selecting the clean task again.
+  self.select(self.row("B3 Review target").id)
+  self.select(clean.id)
   guard !self.status().dirty else { fail("expected a clean draft") }
   self.press("100k stress")
   self.wait("synthetic rows for a clean form", 10_000UL, () => {
@@ -540,7 +608,39 @@ fn Rig::scenario_idle_and_stress(self : Rig) -> Unit raise {
   guard self.status().dirty && self.field("/title") == draft else {
     fail("expected the title edit to dirty the draft")
   }
-  self.press("100k stress")
+  let toggle = self.find_text("100k stress").unwrap().presented_rect
+  let list = self.list_node()
+  guard self.app.ctl.feed().rows().search_by(r => r.id == clean.id)
+    is Some(index) else {
+    fail("the second real task is missing from the live rows")
+  }
+  let tx = toggle.x + toggle.w / 2.0
+  let ty = toggle.y + toggle.h / 2.0
+  let rx = list.presented_rect.x + 40.0
+  let ry = list.presented_rect.y +
+    Float::from_double(index.to_double() * 44.0 + 22.0 - self.scroll_y(list))
+  let ts = @mac.host_now_ns()
+  let batch_start = self.app.bundle.log.length()
+  self.send([
+    Pointer(1U, ts, 0U, Down, Primary, 0U, tx, ty),
+    Pointer(1U, ts, 0U, Up, Primary, 0U, tx, ty),
+    Pointer(1U, ts, 0U, Down, Primary, 0U, rx, ry),
+    Pointer(1U, ts, 0U, Up, Primary, 0U, rx, ry),
+  ])
+  self.step()
+  guard self.app.bundle.log.get(batch_start) is Some(toggle) &&
+    self.app.bundle.log.get(batch_start + 1) is Some(click) &&
+    toggle.action == "toggle_stress" &&
+    click.action == "select_task" &&
+    click.payload == clean.id &&
+    self.app.ctl.selected() == dirty.id &&
+    self.app.ctl.forms().task_of(self.edit_form()) == dirty.id &&
+    self.field("/title") == draft else {
+    fail(
+      "a real row click in the stress toggle batch did not keep the dirty draft",
+    )
+  }
+  say("B3_C0_BATCH", { "clicked": clean.id, "kept": dirty.id })
   self.wait("synthetic rows for a dirty form", 10_000UL, () => {
     self.list_node().vl_total_rows == 100_000
   })
@@ -660,8 +760,9 @@ fn Rig::scenario_conflict(self : Rig, id : String) -> Unit raise {
   })
   let hidden = self.assert_secret_hidden(secret)
   let mine = self.field("/title")
-  self.press("Save Task")
-  self.wait("the 409 conflict", 15_000UL, () => self.status().has_conflict)
+  self.wait_recovery_turn("409", 15_000UL, () => self.status().has_conflict, [
+    "Rebase & Keep Mine", "Reload Server",
+  ])
   if !self.status().secret_has_value {
     fail("the conflict dropped the audit note")
   }
@@ -785,10 +886,12 @@ fn Rig::scenario_replay(self : Rig) -> Unit raise {
   if armed != 200 {
     fail("the drop proxy refused to arm (HTTP \{armed})")
   }
-  self.press("Save Task")
-  self.wait("the lost reply to freeze the write", 30_000UL, () => {
-    self.status().frozen_intent >= 0
-  })
+  self.wait_recovery_turn(
+    "frozen",
+    30_000UL,
+    () => self.status().frozen_intent >= 0,
+    ["Replay Same Key", "Reconcile Read", "Mark Reconciled", "Abandon"],
+  )
   let hidden = self.assert_secret_hidden(secret)
   let frozen = self.status()
   // The frozen write pins the form to its task: picking another row is

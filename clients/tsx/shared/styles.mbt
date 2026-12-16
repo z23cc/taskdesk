@@ -11,6 +11,11 @@ pub const STYLE_ROW_SELECTED : Int32 = 2
 pub const STYLE_BANNER : Int32 = 27
 
 ///|
+/// The detail pane's title, whose text the controller owns: script mounts it
+/// with this style and never writes it again.
+pub const STYLE_PANE_TITLE : Int32 = 24
+
+///|
 fn text_style(size : Float, color : @nb.Color) -> @engine.TextStyle {
   { ..@engine.TextStyle::default(), font_size_pt: size, color, }
 }
@@ -105,7 +110,10 @@ pub fn register_styles(host : @runtime_abi.RuntimeHost) -> Unit {
         text: text_style(14.0, ink),
       },
     ),
-    (24, { layout: base, paint: None, text: text_style(16.0, ink), }),
+    (
+      STYLE_PANE_TITLE,
+      { layout: base, paint: None, text: text_style(16.0, ink), },
+    ),
     (25, { layout: base, paint: None, text: text_style(11.0, muted), }),
     (
       26,

@@ -29,9 +29,11 @@ const mirror = document.querySelector("#mirror");
 
 // Set once the pools and the stream below are wired: startTsxApp already
 // steps once while mounting.
-let feed = null;
+let hooks = null;
 const session = await startTsxApp(canvas, mirror, "/taskdesk_tsx.wasm", {
-  app, templatesJson, beforeStep: () => feed?.() === true,
+  app, templatesJson,
+  beforeStep: () => hooks?.before(),
+  afterStep: () => hooks?.after(),
 });
 const wasm = session.exports;
 if (wasm.td_init(location.origin, "tsx-web-" + crypto.randomUUID()) !== 0) {
@@ -83,21 +85,36 @@ const stream = connectFetchSse("/events", {
   onAuthFailure: () => queued(["link", "revoked"]),
 });
 
-// Runs ahead of every step. Frames are only scheduled on demand (input, a
-// stream event, an HTTP reply, or a step with work left), so an idle page
-// schedules none. Returns whether the slice still has work.
-let disposed = false;
-feed = () => {
-  if (disposed) return false;
-  wasm.td_now(performance.now());
-  const delivered = streamQueue.length > 0;
-  for (const [kind, a, b] of streamQueue.splice(0)) {
-    if (kind === "event") wasm.td_sse_event(a, b);
-    else wasm.td_sse_link(a);
-  }
-  bridgeHttp.beforeStep();
-  listHttp.beforeStep();
-  return delivered || wasm.td_busy() !== 0;
+// Frames are only scheduled on demand: input, a stream event, an HTTP reply,
+// a list retry coming due, or a step with work left. Waiting on the network
+// schedules none. Before a step, what arrived is fed to Wasm; after it, the
+// requests the step queued go out and a list retry delay is armed.
+let disposed = false, retryTimer = 0;
+hooks = {
+  before() {
+    if (disposed) return;
+    wasm.td_now(performance.now());
+    for (const [kind, a, b] of streamQueue.splice(0)) {
+      if (kind === "event") wasm.td_sse_event(a, b);
+      else wasm.td_sse_link(a);
+    }
+    bridgeHttp.beforeStep();
+    listHttp.beforeStep();
+  },
+  after() {
+    if (disposed) return;
+    bridgeHttp.beforeStep();
+    listHttp.beforeStep();
+    clearTimeout(retryTimer);
+    retryTimer = 0;
+    const delay = wasm.td_next_wakeup_ms();
+    if (delay >= 0) {
+      retryTimer = setTimeout(() => {
+        retryTimer = 0;
+        session.wake();
+      }, delay);
+    }
+  },
 };
 wasm.td_sse_link("connecting");
 session.wake();
@@ -105,6 +122,7 @@ session.wake();
 function dispose() {
   if (disposed) return;
   disposed = true;
+  clearTimeout(retryTimer);
   stream.close();
   bridgeHttp.dispose();
   listHttp.dispose();

@@ -137,15 +137,29 @@ pub fn td_now(ms : Double) -> Unit {
 }
 
 ///|
-/// Whether the slice has network or list work and wants frames.
+/// Whether the slice has work the next frame can do. Waiting is not: a
+/// request on the wire wakes the page when its reply lands, and a list retry
+/// delay is armed as a timer (`td_next_wakeup_ms`).
 #export_name("td_busy")
 pub fn td_busy() -> Int32 {
-  let net = match pools.val {
+  let busy = match pools.val {
     Some((b, l)) =>
-      b.active() || l.active() || b.has_completed() || l.has_completed()
+      b.has_completed() ||
+      l.has_completed() ||
+      // A write the bridge holds back (a replay after `retry_after`) is not
+      // on the wire yet, and the bridge exposes no due time to wait for.
+      (forms_in_flight() && b.request_count() == 0)
     None => false
   }
-  (net || ctl.active() || forms_in_flight()).to_int()
+  (busy || ctl.needs_immediate_tick(clock.val)).to_int()
+}
+
+///|
+/// Milliseconds until a list read waiting out its retry delay may start, or
+/// `-1` when none is waiting.
+#export_name("td_next_wakeup_ms")
+pub fn td_next_wakeup_ms() -> Int32 {
+  ctl.next_retry_in_ms(clock.val)
 }
 
 ///|

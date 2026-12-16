@@ -1,6 +1,6 @@
 import {
   Box, Button, Field, SecretField, Show, Text, VirtualList,
-  createSignal, openForm, readFormStatus, resolveFrozen, submitForm,
+  createSignal, openForm, readFormStatus, resolveFrozen,
 } from "@nativebit/tsx";
 
 // One source for both hosts: macOS runs it in QuickJS-NG, the Web in the
@@ -8,8 +8,6 @@ import {
 // file: the host feeds the list from `tasks_list` and owns every field buffer.
 export function TaskDeskSlice() {
   const [selectedId, setSelectedId] = createSignal("");
-  // The task the form edits: "" when the selected row has none behind it.
-  const [taskId, setTaskId] = createSignal("");
   const [stress, setStress] = createSignal(false);
   // The host retargets this form to the selected task; the seed stays empty.
   const edit = openForm("tasks_update", "", {});
@@ -31,20 +29,19 @@ export function TaskDeskSlice() {
           }}
           onAction={(action, rowKey) => {
             if (action !== "select_task") return;
-            // A write in flight or frozen pins the form to its task; the pane
-            // must not name another one, or a save would go to the old task.
+            // The host refuses the same selections and keeps the form on its
+            // task: a write in flight or frozen pins it, and a stress row has
+            // no task, so a draft with edits keeps the selection where it is.
             const status = readFormStatus(edit);
             if (status.in_flight || status.has_frozen) return;
-            // A stress row has no task: the host clears the form for it, so
-            // a draft with edits keeps the selection where it is instead.
             if (stress() && (status.dirty || status.secret_has_value || status.has_conflict)) return;
             setSelectedId(rowKey);
-            setTaskId(stress() ? "" : rowKey);
           }} />
       </Box>
       <Box layout="detail-pane" styleId={23}>
-        <Text styleId={24} text={() => taskId() !== "" ? taskId()
-          : selectedId() === "" ? "Select a task" : selectedId() + " · no task to edit"} />
+        {/* The host owns this title (style 24) and names the task the form
+            edits; script only mounts it. */}
+        <Text styleId={24} text="Select a task" />
         <Text styleId={25} text="Title" />
         <Field form={edit} pointer="/title" widget="text" />
         <Text styleId={25} text="Status" />
@@ -55,11 +52,7 @@ export function TaskDeskSlice() {
         <Field form={edit} pointer="/needs_review" widget="checkbox" />
         <Text styleId={25} text="Audit note" />
         <SecretField form={edit} pointer="/audit_note" />
-        <Button action="submit_edit" styleId={22} label="Save Task"
-          onAction={() => {
-            // A form on no task has nothing to save; the host refuses it too.
-            if (taskId() !== "") submitForm(edit);
-          }} />
+        <Button action="submit_edit" styleId={22} label="Save Task" />
         <Show when="has_conflict" form={edit}>
           <Text styleId={26} text="The task changed on the server." />
           <Button action="conflict_reload" styleId={22} label="Reload Server" />

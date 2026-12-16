@@ -19,6 +19,11 @@ const BANNER_KEY_HI : Int32 = 0x72746474
 pub const LIST_TEMPLATE : String = "task_row"
 
 ///|
+/// What the pane title reads before anything is selected; script mounts it
+/// with this text.
+const PANE_TITLE_NONE : String = "Select a task"
+
+///|
 pub struct SliceController {
   priv host : @runtime_abi.RuntimeHost
   priv forms : TaskForms
@@ -26,6 +31,9 @@ pub struct SliceController {
   priv mut list_h : Int32
   priv mut banner_h : Int32
   priv mut banner : String
+  /// The detail pane's title node, whose text this controller owns.
+  priv mut title_h : Int32
+  priv mut title : String
   priv mut stress : Bool
   /// The list must be given the rows again: they changed, or script reset it.
   priv mut rows_owed : Bool
@@ -49,6 +57,8 @@ pub fn SliceController::new(
     list_h: 0,
     banner_h: 0,
     banner: "",
+    title_h: 0,
+    title: PANE_TITLE_NONE,
     stress: false,
     rows_owed: false,
     selected: "",
@@ -111,14 +121,19 @@ pub fn SliceController::edit_form(self : SliceController) -> Int32 {
 }
 
 ///|
-/// Finds the list the bundle mounted from `task_row`, creates the banner
-/// under the root node and asks for the first list. Run once the host is
-/// mounted.
+/// Finds the list the bundle mounted from `task_row` and the pane title,
+/// creates the banner under the root node and asks for the first list. Run
+/// once the host is mounted.
 pub fn SliceController::on_mounted(self : SliceController) -> Unit {
   if self.list_h <= 0 &&
     self.host.vlist_handle_by_template(LIST_TEMPLATE) is Some(h) {
     self.list_h = h
     self.rows_owed = true
+  }
+  if self.title_h <= 0 &&
+    self.host.text_handle_by_style(STYLE_PANE_TITLE) is Some(h) {
+    self.title_h = h
+    self.sync_pane_title() |> ignore
   }
   if self.banner_h <= 0 {
     self.banner = self.banner_text()
@@ -135,47 +150,72 @@ pub fn SliceController::on_mounted(self : SliceController) -> Unit {
 }
 
 ///|
-/// Script picked a row. A task row retargets the edit form. A row with no
-/// task behind it (a `syn-<n>` stress row, or a row the list no longer holds)
-/// clears the form instead, so the pane never shows one row while its Save
-/// writes another task; a cleared form refuses to submit.
+/// Script picked a row. A task row retargets the edit form. In stress mode
+/// every row is synthetic, and outside it a row the list no longer holds has
+/// no task either: such a row clears the form, which then takes no edits and
+/// saves nothing, and the pane title says so. The title is written here
+/// only, from the task the form edits, so it can never name another one.
 ///
-/// The refusals mirror script's, which decides the pane title from the same
-/// form status: while a write is in flight or frozen the form cannot leave
-/// its task; in stress mode a draft with edits or a conflict is kept rather
-/// than cleared. A refused selection puts the list back on the last row
-/// accepted.
-/// Picking the task already shown reloads it when the list holds a newer
-/// read and the draft is untouched.
+/// While a write is in flight or frozen the form cannot leave its task. In
+/// stress mode a draft with edits, a secret or a conflict is kept rather than
+/// cleared (script refuses alike, so the list highlight agrees). A refused
+/// selection puts the list back on the last row accepted. Picking the task
+/// already shown reloads it when the list holds a newer read and the draft is
+/// untouched.
 pub fn SliceController::on_selected(
   self : SliceController,
   key : String,
 ) -> Unit {
   let form = self.edit_form()
-  if form > 0 && self.forms.task_of(form) == key {
+  if !self.stress && form > 0 && self.forms.task_of(form) == key {
     self.selected = key
     self.refresh_form() |> ignore
+    self.sync_pane_title() |> ignore
     return
   }
   let accepted = if form <= 0 {
     true
+  } else if self.stress {
+    self.forms.clear(form, keep_draft=true)
   } else {
     match self.feed.find(key) {
       Some(row) => self.forms.retarget(form, row)
-      // Outside stress mode script took the row for a task, and picking
-      // another task discards a draft.
-      None => self.forms.clear(form, keep_draft=self.stress)
+      // Script took the row for a task, and picking another task discards
+      // a draft.
+      None => self.forms.clear(form, keep_draft=false)
     }
   }
   if accepted {
     self.selected = key
-    return
+  } else {
+    self.retarget_refusals = self.retarget_refusals + 1
+    if self.list_h > 0 {
+      self.host.nb_rt_vlist_set_selected(self.list_h, self.selected) |> ignore
+    }
   }
-  // Back to the last accepted row, which is what script still shows.
-  self.retarget_refusals = self.retarget_refusals + 1
-  if self.list_h > 0 {
-    self.host.nb_rt_vlist_set_selected(self.list_h, self.selected) |> ignore
+  self.sync_pane_title() |> ignore
+}
+
+///|
+/// Brings the pane title in line with the form: the task it edits, else the
+/// selected row with no task behind it. Returns `true` when it changed.
+fn SliceController::sync_pane_title(self : SliceController) -> Bool {
+  guard self.title_h > 0 else { return false }
+  let form = self.edit_form()
+  let task = if form > 0 { self.forms.task_of(form) } else { "" }
+  let text = if task != "" {
+    task
+  } else if self.selected == "" {
+    PANE_TITLE_NONE
+  } else {
+    "\{self.selected} · no task to edit"
   }
+  guard text != self.title else { return false }
+  guard self.host.nb_rt_set_text(self.title_h, text) == @runtime_abi.OK else {
+    return false
+  }
+  self.title = text
+  true
 }
 
 ///|
@@ -262,6 +302,36 @@ pub fn SliceController::active(self : SliceController) -> Bool {
 }
 
 ///|
+/// Whether a tick at `now_ms` has work it can do right away: a list read
+/// to start, or rows the list can take. Waiting on a reply or a retry delay
+/// is not such work.
+pub fn SliceController::needs_immediate_tick(
+  self : SliceController,
+  now_ms : UInt64,
+) -> Bool {
+  self.feed.ready_to_send(now_ms) || self.rows_ready()
+}
+
+///|
+/// Milliseconds until a list read waiting out its retry delay may start, or
+/// `-1` when none is waiting.
+pub fn SliceController::next_retry_in_ms(
+  self : SliceController,
+  now_ms : UInt64,
+) -> Int32 {
+  match self.feed.next_retry_in_ms(now_ms) {
+    Some(ms) => ms.to_int()
+    None => -1
+  }
+}
+
+///|
+/// Whether the list is owed rows it can be given now.
+fn SliceController::rows_ready(self : SliceController) -> Bool {
+  self.rows_owed && !self.stress && self.list_h > 0 && self.feed.loads() > 0
+}
+
+///|
 /// One host tick, outside any frame: advance the bridge, the list read, then
 /// bring the list and banner up to date. Returns `true` when the scene may
 /// have changed.
@@ -272,14 +342,18 @@ pub fn SliceController::tick(
   now_ms : UInt64,
 ) -> Bool {
   guard self.host.state() is Mounted else { return false }
+  // A write that settles (a conflict, a frozen intent, a reconciliation)
+  // shows or hides the recovery buttons: that needs a frame too.
+  let form = self.edit_form()
+  let before = self.form_status(form)
   self.pump_forms(bridge_transport)
   if self.feed.pump(list_transport, now_ms) {
     self.rows_owed = true
   }
   // Every tick, not only when a read lands: a draft that was dirty or
   // composing then may since have settled.
-  let mut changed = self.refresh_form()
-  if self.rows_owed && !self.stress && self.list_h > 0 && self.feed.loads() > 0 {
+  let mut changed = self.refresh_form() || self.form_status(form) != before
+  if self.rows_ready() {
     let rc = self.host.nb_rt_vlist_set_rows_json(
       self.list_h,
       rows_json(self.feed.rows()),
@@ -296,9 +370,24 @@ pub fn SliceController::tick(
       changed = true
     }
   }
+  if self.sync_pane_title() {
+    changed = true
+  }
   // Bridge completions settle drafts and statuses outside any dispatch.
   self.host.sync_forms()
   changed
+}
+
+///|
+fn SliceController::form_status(
+  self : SliceController,
+  form : Int32,
+) -> @runtime_abi.FormStatus? {
+  if form > 0 {
+    Some(@runtime_abi.FormPort::status(self.forms, form))
+  } else {
+    None
+  }
 }
 
 ///|

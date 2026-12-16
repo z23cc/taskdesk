@@ -59,6 +59,29 @@ pub fn TaskListFeed::last_error(self : TaskListFeed) -> String {
 }
 
 ///|
+/// Whether a read is owed and may start at `now_ms`.
+pub fn TaskListFeed::ready_to_send(
+  self : TaskListFeed,
+  now_ms : UInt64,
+) -> Bool {
+  self.in_flight is None && self.wanted && now_ms >= self.not_before_ms
+}
+
+///|
+/// Milliseconds until an owed read waiting out its retry delay may start,
+/// `None` when none is waiting.
+pub fn TaskListFeed::next_retry_in_ms(
+  self : TaskListFeed,
+  now_ms : UInt64,
+) -> UInt64? {
+  if self.in_flight is None && self.wanted && now_ms < self.not_before_ms {
+    Some(self.not_before_ms - now_ms)
+  } else {
+    None
+  }
+}
+
+///|
 /// Whether a read is on the wire or owed.
 pub fn TaskListFeed::active(self : TaskListFeed) -> Bool {
   self.wanted || self.in_flight is Some(_)
@@ -132,6 +155,14 @@ pub fn TaskListFeed::pump(
         }
         _ => failed("tasks_list reply is not JSON")
       }
+    // Retrying a refused credential only repeats the refusal. A later change
+    // event or reconnect asks again.
+    Ok({ status: 401 | 403 as status, .. }) => {
+      self.failures = self.failures + 1
+      self.last_error = "tasks_list HTTP \{status}"
+      self.wanted = false
+      false
+    }
     Ok({ status, .. }) => failed("tasks_list HTTP \{status}")
     Err(error) => failed(error.reason())
   }

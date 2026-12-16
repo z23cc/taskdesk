@@ -197,12 +197,46 @@ async function scenarios(call, url, env, tmp, h) {
   await call("Page.enable");
   await call("Runtime.enable");
   await call("Emulation.setDeviceMetricsOverride", { width: 1200, height: 800, deviceScaleFactor: 1, mobile: false });
+  if ((await env.proxy.admin("POST", "/__hold_list")).status !== 200) {
+    throw new Error("web C0: could not hold the first list request");
+  }
   await call("Page.navigate", { url });
   await wait("the page", `document.documentElement.dataset.ready === "1"`, 30_000);
   await ev(HELPERS);
-  await wait("the live list", `(() => { const s = __taskdesk.state(); return s.link === "live" && s.rows.length >= 6 && __b3.options().length === s.rows.length; })()`);
+  await wait("the live link with a list request in flight", `__taskdesk.state().link === "live" &&
+    __taskdesk.wasm.td_l_request_count() === 1`);
+  if (!(await env.proxy.state()).list_held) throw new Error("web C0: the list request did not reach the proxy");
+  await frames(2);
+  const held = await ev(`(async () => {
+    const before = __taskdesk.rafCount;
+    await new Promise(resolve => setTimeout(resolve, 300));
+    return { raf_delta: __taskdesk.rafCount - before, busy: __taskdesk.wasm.td_busy(),
+      pending: __taskdesk.wasm.td_l_request_count() };
+  })()`);
+  if (held.raf_delta !== 0 || held.busy !== 0 || held.pending !== 1 ||
+      !(await env.proxy.state()).list_held) {
+    throw new Error(`web C0: list read on the wire ${JSON.stringify(held)}`);
+  }
+  if ((await env.proxy.admin("POST", "/__fail_list")).status !== 200) {
+    throw new Error("web C0: could not release the held list request");
+  }
+  await wait("the retry backoff after HTTP 503", `__taskdesk.wasm.td_next_wakeup_ms() > 0`);
+  await frames(2);
+  const backoff = await ev(`(async () => {
+    const before = __taskdesk.rafCount;
+    const due = __taskdesk.wasm.td_next_wakeup_ms();
+    await new Promise(resolve => setTimeout(resolve, 100));
+    return { due, raf_delta: __taskdesk.rafCount - before,
+      pending: __taskdesk.wasm.td_l_request_count(), loads: __taskdesk.state().loads };
+  })()`);
+  if (backoff.due <= 0 || backoff.raf_delta !== 0 || backoff.pending !== 0 || backoff.loads !== 0) {
+    throw new Error(`web C0: list retry backoff ${JSON.stringify(backoff)}`);
+  }
+  await wait("the live list after the timer retry", `(() => { const s = __taskdesk.state(); return s.link === "live" && s.rows.length >= 6 && __b3.options().length === s.rows.length; })()`);
   const nonce = String(Date.now() % 1_000_000);
   const seen = {};
+  seen.B3_C0_LIST_WAIT = { wire_raf_delta: held.raf_delta, backoff_raf_delta: backoff.raf_delta, retry_loaded: true };
+  console.log(`[web] B3_C0_LIST_WAIT ${JSON.stringify(seen.B3_C0_LIST_WAIT)}`);
   const ready = await state();
   seen.B3_READY = { rows: ready.rows.length, list_h: ready.list_h, nonce };
   console.log(`[web] B3_READY ${JSON.stringify(seen.B3_READY)}`);
@@ -264,14 +298,15 @@ async function scenarios(call, url, env, tmp, h) {
   await press("Live tasks");
   await wait("the live rows", `(() => { const s = __taskdesk.state(); return !s.stress && __b3.options().length === s.rows.length && __b3.options()[0]?.getAttribute("aria-setsize") === String(s.rows.length); })()`);
 
-  async function clickStressRow() {
-    await press("100k stress");
+  async function clickStressRow(skipKey = null) {
+    if (skipKey === null) await press("100k stress");
     await wait("the synthetic rows", `__b3.options()[0]?.getAttribute("aria-setsize") === "100000"`);
     const target = await ev(`(() => {
       const box = __b3.rect(__b3.list());
       const row = __b3.options().find((el) => {
         const r = __b3.rect(el);
-        return r.y >= box.y + 44 && r.y + r.h <= box.y + box.h - 44;
+        const key = "syn-" + (Number(el.getAttribute("aria-posinset")) - 1);
+        return key !== ${JSON.stringify(skipKey)} && r.y >= box.y + 44 && r.y + r.h <= box.y + box.h - 44;
       });
       return { key: "syn-" + (Number(row.getAttribute("aria-posinset")) - 1), at: __b3.centre(row) };
     })()`);
@@ -298,13 +333,35 @@ async function scenarios(call, url, env, tmp, h) {
     const s = __taskdesk.state();
     return s.selected === ${JSON.stringify(cleanKey)} && s.form.task === "" && Boolean(__b3.byLabel(${JSON.stringify(pane)}));
   })()`);
+  await click(`__b3.fieldAfter("Title")`);
+  await typeKeys("empty");
+  await click(`__b3.fieldAfter("Needs review")`);
+  await click(`__b3.fieldAfter("Audit note")`);
+  await typeKeys("private");
+  const empty = await ev(`({
+    status: __taskdesk.formStatus(), title: __b3.fieldAfter("Title").textContent,
+    checked: __b3.fieldAfter("Needs review").getAttribute("aria-checked"),
+    secretWidget: __b3.fieldAfter("Audit note").textContent
+  })`);
+  if (empty.status.dirty || empty.status.secret_has_value || empty.status.has_conflict ||
+      empty.title !== "" || empty.checked !== "false" || empty.secretWidget !== "") {
+    throw new Error(`web C0: an empty form kept an edit or failed to restore a widget ${JSON.stringify(empty)}`);
+  }
+  const nextKey = await clickStressRow(cleanKey);
+  await wait("the next synthetic row after edits to an empty form", `(() => {
+    const s = __taskdesk.state();
+    return s.selected === ${JSON.stringify(nextKey)} && s.form.task === "";
+  })()`);
+  seen.B3_C0_EMPTY_EDITS = { from: cleanKey, to: nextKey, clean: true };
+  console.log(`[web] B3_C0_EMPTY_EDITS ${JSON.stringify(seen.B3_C0_EMPTY_EDITS)}`);
+
   await wait("no pending network work before Save Task", `__taskdesk.wasm.td_busy() === 0`);
   const forwarded = (await env.proxy.state()).forwarded;
   await press("Save Task");
   await sleep(300);
   const forwardedDelta = (await env.proxy.state()).forwarded - forwarded;
   if (forwardedDelta !== 0 || (await status()).task !== "") {
-    throw new Error(`web C0: Save Task on ${cleanKey} forwarded ${forwardedDelta} requests or retargeted the form from ${clean}`);
+    throw new Error(`web C0: Save Task on ${nextKey} forwarded ${forwardedDelta} requests or retargeted the form from ${clean}`);
   }
   await leaveStress();
 
@@ -318,7 +375,7 @@ async function scenarios(call, url, env, tmp, h) {
       refused.form.title !== draft || !await ev(`Boolean(__b3.byLabel(${JSON.stringify(dirtyTask)}))`)) {
     throw new Error(`web C0: click on ${refusedKey} did not keep the selected task and draft`);
   }
-  // Save on a form with no task is a no-op in script, not a refused dispatch.
+  // Save on a form with no task must leave dispatch error-free.
   const dispatchError = await ev(`__taskdesk.stat(8)`);
   if (dispatchError !== 0) throw new Error(`web C0: a dispatch failed (${dispatchError})`);
   seen.B3_C0_STRESS = { clean_key: cleanKey, pane, forwarded_delta: forwardedDelta, refused_key: refusedKey, draft_kept: true, dispatch_error: dispatchError };

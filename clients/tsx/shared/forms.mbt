@@ -128,16 +128,17 @@ pub fn TaskForms::clear(
   keep_draft~ : Bool,
 ) -> Bool {
   guard self.slots.get(form) is Some(slot) else { return false }
+  // A slot on no task takes no edits, so it has nothing to lose.
+  if slot.task_id == "" {
+    return true
+  }
   if self.pinned(form) {
     return false
   }
-  let touched = self.bridge.form_status(slot.bridge_h) is Some(st) &&
-    (st.dirty || st.secret_has_value || st.has_conflict)
-  if touched && keep_draft {
+  if keep_draft &&
+    self.bridge.form_status(slot.bridge_h) is Some(st) &&
+    (st.dirty || st.secret_has_value || st.has_conflict) {
     return false
-  }
-  if slot.task_id == "" && !touched {
-    return true
   }
   let next = self.bridge.open_form(slot.op_name, "", "{}")
   guard next > 0 else { return false }
@@ -291,7 +292,9 @@ pub impl @runtime_abi.FormPort for TaskForms with fn write_field(
   pointer,
   value,
 ) {
-  guard self.slots.get(form) is Some(slot) else { return }
+  // A slot on no task takes no edits: its draft stays clean, and the next
+  // form sync puts the widget back.
+  guard self.slots.get(form) is Some(slot) && slot.task_id != "" else { return }
   if self.is_bool_pointer(slot.op_name, pointer) {
     self.bridge.apply_bool_edit(slot.bridge_h, pointer, value == "true")
     |> ignore
@@ -307,11 +310,11 @@ pub impl @runtime_abi.FormPort for TaskForms with fn write_secret(
   pointer,
   value,
 ) {
-  let h = self.bridge_h(form)
+  guard self.slots.get(form) is Some(slot) && slot.task_id != "" else { return }
   // The plaintext exists only inside this closure, on its way into the
   // bridge's isolated secret store.
   value.with_plaintext(text => {
-    self.bridge.apply_write_only_edit(h, pointer, text) |> ignore
+    self.bridge.apply_write_only_edit(slot.bridge_h, pointer, text) |> ignore
   })
 }
 
@@ -320,9 +323,9 @@ pub impl @runtime_abi.FormPort for TaskForms with fn submit_form(self, form) {
   guard self.slots.get(form) is Some(slot) else {
     return @runtime_abi.ERR_STALE_HANDLE
   }
-  // A slot on no task has nothing to write to: before the first selection,
-  // and after a row without a task cleared it.
-  guard slot.task_id != "" else { return @runtime_abi.ERR_WRITE_GATE_CLOSED }
+  // A slot on no task (before the first selection, or cleared by a row with
+  // no task) has nothing to save: pressing Save is a no-op, not a failure.
+  guard slot.task_id != "" else { return @runtime_abi.OK }
   self.bridge.submit_form(slot.bridge_h, (self.clock)())
 }
 

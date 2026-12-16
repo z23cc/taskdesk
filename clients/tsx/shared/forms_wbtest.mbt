@@ -327,11 +327,23 @@ test "lost write freezes the original key and blocks retarget until replay settl
 }
 
 ///|
-test "FormPort cannot submit the empty slot before any task selection" {
-  let (forms, empty, _) = form_fixture(choose_task=false)
+test "FormPort ignores edits and Save before any task selection" {
+  let (forms, empty, driver) = form_fixture(choose_task=false)
   let port : &@runtime_abi.FormPort = forms
   assert_eq(forms.task_of(empty), "")
-  assert_eq(port.submit_form(empty), @runtime_abi.ERR_WRITE_GATE_CLOSED)
+  let before = port.status(empty)
+  let title = port.read_field(empty, "/title")
+  let review = port.read_field(empty, "/needs_review")
+  port.write_field(empty, "/title", "unbound edit")
+  port.write_field(empty, "/needs_review", "true")
+  set_audit_note(port, empty, driver, "unbound secret")
+  assert_eq(port.status(empty), before)
+  assert_false(port.status(empty).dirty)
+  assert_false(port.status(empty).secret_has_value)
+  assert_false(port.status(empty).has_conflict)
+  assert_eq(port.read_field(empty, "/title"), title)
+  assert_eq(port.read_field(empty, "/needs_review"), review)
+  assert_eq(port.submit_form(empty), @runtime_abi.OK)
   let wire = ScriptedTransport::new()
   forms.pump(wire, budget=1)
   assert_true(wire.requests.is_empty())

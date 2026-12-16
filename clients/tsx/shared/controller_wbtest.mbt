@@ -16,6 +16,9 @@ impl @runtime_abi.BundlePort for MountBundle with fn mount(self, scope, node) {
   guard self.host.val is Some(host) else { return -1 }
   let form = host.nb_rt_open_form(EDIT_OP, "", "{}")
   guard form > 0 else { return form }
+  guard host.nb_rt_create_text(scope, node, 8, 0, "Select a task", 24) > 0 else {
+    return -1
+  }
   self.list_h = host.nb_rt_mount_vlist(scope, node, 7, 0, "task_row", 400.0)
   guard self.list_h > 0 else { return self.list_h }
   0
@@ -114,8 +117,13 @@ fn Rig::new(rows : Array[TaskRow]) -> Rig raise {
 
 ///|
 fn Rig::tick(self : Rig) -> Unit {
+  self.ctl_turn() |> ignore
+}
+
+///|
+fn Rig::ctl_turn(self : Rig) -> Bool {
   self.now = self.now + 1UL
-  self.ctl.tick(self.bridge_wire, self.list_wire, self.now) |> ignore
+  self.ctl.tick(self.bridge_wire, self.list_wire, self.now)
 }
 
 ///|
@@ -319,7 +327,7 @@ test "a stress row cannot take selection from a dirty task draft" {
 }
 
 ///|
-test "a clean task draft clears on a stress row and cannot submit" {
+test "a clean task draft clears on a stress row and Save is a no-op" {
   let first = task_fixture()
   let rig = Rig::new([first])
   rig.ctl.on_selected(first.id)
@@ -330,21 +338,107 @@ test "a clean task draft clears on a stress row and cannot submit" {
   assert_eq(rig.ctl.selected(), "syn-3")
   assert_eq(rig.ctl.forms().task_of(rig.form), "")
   assert_eq(rig.port.read_field(rig.form, "/title"), "")
-  assert_eq(rig.port.submit_form(rig.form), @runtime_abi.ERR_WRITE_GATE_CLOSED)
+  assert_eq(rig.port.submit_form(rig.form), @runtime_abi.OK)
   rig.tick()
   assert_true(rig.bridge_wire.requests.is_empty())
 }
 
 ///|
-test "an absent live row clears the task and discards its dirty draft" {
+test "a vanished live row clears the draft, updates the pane and makes Save a no-op" {
   let first = task_fixture()
   let rig = Rig::new([first])
   rig.ctl.on_selected(first.id)
   rig.port.write_field(rig.form, "/title", "unsaved title")
   assert_true(rig.port.status(rig.form).dirty)
   rig.ctl.on_selected("tsk_missing")
+  let host = rig.ctl.host()
+  let shaper = @engine.DeterministicMetricsShaper::new()
+  host.flush(shaper) |> ignore
+  let nodes = host.driver().scene().collect_ax_scene_nodes()
+  assert_true(nodes.iter().any(n => n.text == "tsk_missing · no task to edit"))
   assert_eq(rig.ctl.selected(), "tsk_missing")
   assert_eq(rig.ctl.forms().task_of(rig.form), "")
   assert_eq(rig.port.read_field(rig.form, "/title"), "")
   assert_false(rig.port.status(rig.form).dirty)
+  let counters = host.bundle_errors()
+  assert_eq(rig.port.submit_form(rig.form), @runtime_abi.OK)
+  rig.tick()
+  assert_true(rig.bridge_wire.requests.is_empty())
+  assert_eq(host.bundle_errors(), counters)
+}
+
+///|
+test "a real row dispatched in the stress toggle batch cannot take a dirty draft" {
+  let first = task_fixture()
+  let second = second_fixture()
+  let rig = Rig::new([first, second])
+  rig.ctl.on_selected(first.id)
+  rig.port.write_field(rig.form, "/title", "unsaved before stress")
+  rig.ctl.on_stress(true)
+  rig.ctl.on_selected(second.id)
+  assert_eq(rig.ctl.selected(), first.id)
+  assert_eq(rig.ctl.forms().task_of(rig.form), first.id)
+  assert_eq(rig.port.read_field(rig.form, "/title"), "unsaved before stress")
+  assert_true(rig.port.status(rig.form).dirty)
+  assert_eq(rig.port.submit_form(rig.form), @runtime_abi.OK)
+  rig.tick()
+  guard rig.bridge_wire.requests is [(_, request)] else {
+    fail("expected exactly one PATCH for the retained draft")
+  }
+  assert_true(request.verb is Patch)
+  assert_eq(request.path, "/tasks/tsk_first")
+}
+
+///|
+test "typing on an empty stress form cannot block the next synthetic selection" {
+  let rig = Rig::new([task_fixture()])
+  rig.ctl.on_stress(true)
+  for key in ["syn-3", "syn-4", "syn-5"] {
+    rig.ctl.on_selected(key)
+    assert_eq(rig.ctl.selected(), key)
+    assert_eq(rig.ctl.forms().task_of(rig.form), "")
+    rig.port.write_field(rig.form, "/title", "unbound edit")
+  }
+}
+
+///|
+test "the controller wants an immediate tick when a list read or row delivery is ready" {
+  let rig = Rig::new([task_fixture()])
+  assert_false(rig.ctl.needs_immediate_tick(rig.now))
+  assert_eq(rig.ctl.next_retry_in_ms(rig.now), -1)
+  rig.ctl.feed().request()
+  assert_true(rig.ctl.needs_immediate_tick(rig.now))
+  rig.tick()
+  assert_false(rig.ctl.needs_immediate_tick(rig.now))
+  assert_eq(rig.ctl.next_retry_in_ms(rig.now), -1)
+  rig.list_wire.completion = Some(Err(NotSent(reason="transient read failure")))
+  rig.tick()
+  assert_false(rig.ctl.needs_immediate_tick(rig.now + 249UL))
+  assert_eq(rig.ctl.next_retry_in_ms(rig.now + 249UL), 1)
+  assert_true(rig.ctl.needs_immediate_tick(rig.now + 250UL))
+  assert_eq(rig.ctl.next_retry_in_ms(rig.now + 250UL), -1)
+
+  // Beginning a fresh turn after stress mode may owe just a list repaint.
+  let settled = Rig::new([task_fixture()])
+  settled.ctl.on_stress(true)
+  assert_false(settled.ctl.needs_immediate_tick(settled.now))
+  settled.ctl.on_stress(false)
+  assert_true(settled.ctl.needs_immediate_tick(settled.now))
+  assert_true(settled.ctl_turn())
+  assert_false(settled.ctl.needs_immediate_tick(settled.now))
+}
+
+///|
+test "a lost reply alone makes the controller tick request a frame" {
+  let first = task_fixture()
+  let rig = Rig::new([first])
+  rig.ctl.on_selected(first.id)
+  rig.port.write_field(rig.form, "/title", "draft awaiting reply")
+  assert_eq(rig.port.submit_form(rig.form), @runtime_abi.OK)
+  assert_false(rig.ctl_turn())
+  assert_true(rig.port.status(rig.form).in_flight)
+  rig.bridge_wire.completion = Some(Err(Lost(reason="connection dropped")))
+  assert_true(rig.ctl_turn())
+  assert_true(rig.port.status(rig.form).frozen_intent >= 0)
+  assert_false(rig.ctl_turn())
 }

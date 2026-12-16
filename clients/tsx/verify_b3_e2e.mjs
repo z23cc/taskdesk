@@ -378,7 +378,11 @@ async function verifyMac(tmp) {
         lost.proxy = await env.proxy.state();
         await restartBehindProxy(env, tmp, "mac");
       }
-      seen[tag] = body;
+      if (tag === "B3_C0_RECOVERY") {
+        (seen.B3_C0_RECOVERY ??= []).push(body);
+      } else {
+        seen[tag] = body;
+      }
       if (tag === "B3_PASS") {
         assert(body.bundle_errors === 0, `mac: ${body.bundle_errors} bundle calls failed`);
         break;
@@ -410,6 +414,24 @@ function summarize(platform, seen, mcp, lost, after, env) {
     s1.click_action === "select_task" && s1.click_key === s1.expected_key && s1.click_js_entries === 1,
     `${platform} S1 click: ${JSON.stringify(s1)}`,
   );
+
+  if (platform === "mac") {
+    assert(seen.B3_C0_VANISHED?.save_rc === 0 && seen.B3_C0_VANISHED.bundle_errors === 0,
+      `mac C0 vanished row: ${JSON.stringify(seen.B3_C0_VANISHED)}`);
+    assert(seen.B3_C0_BATCH?.clicked && seen.B3_C0_BATCH.clicked !== seen.B3_C0_BATCH.kept,
+      `mac C0 batched selection: ${JSON.stringify(seen.B3_C0_BATCH)}`);
+    for (const status of ["409", "frozen"]) {
+      assert(seen.B3_C0_RECOVERY?.some((entry) => entry.status === status && entry.steps === 2),
+        `mac C0 recovery on ${status}: ${JSON.stringify(seen.B3_C0_RECOVERY)}`);
+    }
+  } else {
+    const listWait = seen.B3_C0_LIST_WAIT;
+    assert(listWait?.wire_raf_delta === 0 && listWait.backoff_raf_delta === 0 && listWait.retry_loaded,
+      `web C0 list wait: ${JSON.stringify(listWait)}`);
+    const emptyEdits = seen.B3_C0_EMPTY_EDITS;
+    assert(emptyEdits?.clean && emptyEdits.from !== emptyEdits.to,
+      `web C0 empty edits: ${JSON.stringify(emptyEdits)}`);
+  }
 
   const idle = seen.B3_C0_IDLE;
   assert(platform === "mac" ? idle?.steps === 1 : idle?.raf_delta === 0, `${platform} C0 idle: ${JSON.stringify(idle)}`);
