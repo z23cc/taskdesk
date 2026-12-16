@@ -967,6 +967,9 @@ fn Rig::scenario_replay(self : Rig) -> Unit raise {
 }
 
 ///|
+const S5_ROUNDS : Int = 1000
+
+///|
 fn Rig::scenario_sandbox(self : Rig) -> Unit raise {
   let baseline = @quickjs.live_bytes_total()
   let probes : Array[(String, String, @quickjs.JsFault)] = [
@@ -1026,7 +1029,7 @@ fn Rig::scenario_sandbox(self : Rig) -> Unit raise {
   if @quickjs.live_bytes_total() != baseline {
     fail("a sandbox probe leaked \{@quickjs.live_bytes_total() - baseline} B")
   }
-  // 100 mount/frame/dispose rounds of the real bundle on its own host.
+  // 1,000 mount/frame/dispose rounds of the real bundle on its own host.
   let host = @runtime_abi.RuntimeHost::new(
     @signal.SceneDriver::new(
       @signal.Graph::new(),
@@ -1047,7 +1050,7 @@ fn Rig::scenario_sandbox(self : Rig) -> Unit raise {
     fail("the sandbox host refused the bundle")
   }
   let shaper = @engine.DeterministicMetricsShaper::new()
-  for round in 0..<100 {
+  for round in 0..<S5_ROUNDS {
     if host.mount() != 0 {
       fail("mount round \{round} failed")
     }
@@ -1065,11 +1068,11 @@ fn Rig::scenario_sandbox(self : Rig) -> Unit raise {
   host.close() |> ignore
   let leaked = @quickjs.live_bytes_total() - baseline
   if leaked != 0L || !bundle.is_closed() {
-    fail("100 rounds leaked \{leaked} B")
+    fail("\{S5_ROUNDS} rounds leaked \{leaked} B")
   }
   say("B3_S5", {
     "probes": Json::object(results),
-    "rounds": Json::number(100.0),
+    "rounds": Json::number(S5_ROUNDS.to_double()),
     "live_bytes_before_close": Json::number(live_before_close.to_double()),
     "live_bytes_after_close": Json::number(leaked.to_double()),
     "memory_limit_bytes": Json::number(

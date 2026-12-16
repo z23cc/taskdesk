@@ -483,6 +483,13 @@ function summarize(platform, seen, mcp, lost, after, env) {
     `${platform} S3: 422 ${s3.field_errors.join(", ")}; ${platform === "mac" ? `NBAX v5 invalid nodes=${s3.nbax_invalid_nodes} (${s3.nbax_invalid_role}, flags 0x${(s3.nbax_flags >>> 0).toString(16)})` : `aria-invalid on ${s3.aria_invalid}`}`,
     `${platform} S4: 409 Keep -> r${keep.revision} (audit note kept, hidden), 409 Reload -> "${reload.title}"; dropped reply frozen (click on ${pinned.clicked} refused, pane and form stay on ${pinned.task}), server SIGKILLed + restarted, replay -> r${after.row.revision}, receipts=${after.receipts.length}, change_log updates for the lost write=1, audit note absent from SQLite/WAL`,
   ];
+  if (platform === "mac") {
+    const s5 = seen.B3_S5;
+    assert(
+      s5?.rounds === 1000 && s5.live_bytes_after_close === 0,
+      `mac S5: ${JSON.stringify(s5)}`,
+    );
+  }
   if (seen.B3_S5) {
     const s5 = seen.B3_S5;
     lines.push(`${platform} S5: ${JSON.stringify(s5)}`);

@@ -4,6 +4,8 @@
 //     --bundle dist/app.bundle.js [--db taskdesk.db --server-bin server.exe]
 //   taskdesk_tsx.exe --verify-live <base_url> --token <tok> --db <path> \
 //     --server-bin <bin> --bundle <app.bundle.js>
+//   taskdesk_tsx.exe --startup-probe <base_url> --token <tok> \
+//     --bundle <app.bundle.js>
 
 ///|
 struct Args {
@@ -13,6 +15,7 @@ struct Args {
   db : String
   server_bin : String
   verify : Bool
+  probe : Bool
 }
 
 ///|
@@ -23,6 +26,7 @@ fn parse_args(argv : Array[String]) -> Args {
   let mut db = ""
   let mut server_bin = ""
   let mut verify = false
+  let mut probe = false
   let mut i = 1
   while i < argv.length() {
     let value = if i + 1 < argv.length() { Some(argv[i + 1]) } else { None }
@@ -34,6 +38,11 @@ fn parse_args(argv : Array[String]) -> Args {
       ("--verify-live", Some(v)) => {
         url = v
         verify = true
+        i += 1
+      }
+      ("--startup-probe", Some(v)) => {
+        url = v
+        probe = true
         i += 1
       }
       ("--token", Some(v)) => {
@@ -59,7 +68,7 @@ fn parse_args(argv : Array[String]) -> Args {
   while url.has_suffix("/") {
     url = url.exact_view(start=0, end=url.length() - 1).to_owned()
   }
-  { url, token, bundle, db, server_bin, verify, }
+  { url, token, bundle, db, server_bin, verify, probe, }
 }
 
 ///|
@@ -252,7 +261,19 @@ fn run_gui(args : Args) -> Unit raise {
 
 ///|
 fn main {
+  let t0 = @mac.host_now_ns()
   let args = parse_args(@env.args())
+  if args.probe {
+    let ok = run_startup_probe(args, t0) catch {
+      error => {
+        println("B4_FAIL \{error}")
+        false
+      }
+    }
+    @mac.host_flush_stdout()
+    @env.exit(if ok { 0 } else { 1 })
+    return
+  }
   if args.verify {
     let ok = run_verify(args) catch {
       error => {

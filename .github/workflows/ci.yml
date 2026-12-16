@@ -159,6 +159,11 @@ jobs:
         working-directory: taskdesk
         run: node clients/tsx/verify_b3_e2e.mjs --skip-build
 
+      - name: Gate TSX host startup (first frame < 250 ms, QuickJS init p50 < 1 ms)
+        if: runner.os == 'macOS'
+        working-directory: taskdesk
+        run: node clients/tsx/verify_b4_startup.mjs
+
       - name: Package and cold-smoke the macOS preview
         if: runner.os == 'macOS'
         working-directory: taskdesk
