@@ -3,7 +3,10 @@
 // host and by the Web host against a real `taskdesk/server`, through the five
 // live scenarios.
 //
-//   node clients/tsx/verify_b3_e2e.mjs [--skip-build] [--only mac|web]
+//   node clients/tsx/verify_b3_e2e.mjs [--skip-build] [--only mac|web] [--browser chrome|webkit|all]
+//
+// Set PLAYWRIGHT_MODULE to the Playwright entry point and install its WebKit
+// build before running the default (both browsers).
 //
 // Each platform gets its own temporary SQLite database, a real HTTP server, the
 // drop proxy in front of it, and an independent `server --stdio` process as the
@@ -37,6 +40,7 @@ const option = (name) => {
   return at >= 0 ? args[at + 1] : undefined;
 };
 const only = option("--only");
+const browser = flag("--browser") ? option("--browser") : "all";
 
 function assert(condition, message) {
   if (!condition) throw new Error(typeof message === "function" ? message() : message);
@@ -406,7 +410,7 @@ async function verifyMac(tmp) {
 
 function summarize(platform, seen, mcp, lost, after, env) {
   const s1 = seen.B3_S1;
-  // The macOS rig steps exactly once per wheel event; Chrome may present an
+  // The macOS rig steps exactly once per wheel event; browsers may present an
   // extra frame around the burst, never fewer than one per wheel.
   const framesOk = platform === "mac" ? s1.frames === 240 : s1.frames >= 240;
   assert(framesOk && s1.scroll_js_entries === 0, `${platform} S1 scroll: ${JSON.stringify(s1)}`);
@@ -493,6 +497,7 @@ function summarize(platform, seen, mcp, lost, after, env) {
 // -- main ----------------------------------------------------------------------
 
 async function main() {
+  assert(["chrome", "webkit", "all"].includes(browser), "--browser must be chrome, webkit or all");
   if (!flag("--skip-build")) build();
   const tmp = mkdtempSync(join(tmpdir(), "taskdesk-b3-"));
   const report = [];
@@ -500,7 +505,10 @@ async function main() {
     if (only !== "web") report.push(...(await verifyMac(tmp)));
     if (only !== "mac") {
       const { verifyWeb } = await import("./web/verify_web.mjs");
-      report.push(...(await verifyWeb(tmp, { stack, teardown, restartBehindProxy, lostWriteFacts, assertNoPlaintext, summarize, TSX, TOKEN, WEB_WASM })));
+      const harness = { stack, teardown, restartBehindProxy, lostWriteFacts, assertNoPlaintext, summarize, TSX, TOKEN, WEB_WASM };
+      for (const engine of browser === "all" ? ["chrome", "webkit"] : [browser]) {
+        report.push(...(await verifyWeb(tmp, harness, engine)));
+      }
     }
   } finally {
     rmSync(tmp, { recursive: true, force: true });

@@ -154,7 +154,14 @@ jobs:
           moon check --deny-warn --target wasm-gc ./web
           bash build_release.sh
 
-      - name: Verify the TSX slice end to end (macOS host and Chrome)
+      - name: Install Playwright WebKit for the TSX verifier
+        if: runner.os == 'macOS'
+        run: |
+          npm install --prefix "$RUNNER_TEMP/taskdesk-playwright" --no-save --no-package-lock playwright@1.66.0
+          "$RUNNER_TEMP/taskdesk-playwright/node_modules/.bin/playwright" install webkit
+          echo "PLAYWRIGHT_MODULE=$RUNNER_TEMP/taskdesk-playwright/node_modules/playwright/index.mjs" >> "$GITHUB_ENV"
+
+      - name: Verify the TSX slice end to end (macOS host, Chrome and WebKit)
         if: runner.os == 'macOS'
         working-directory: taskdesk
         run: node clients/tsx/verify_b3_e2e.mjs --skip-build
