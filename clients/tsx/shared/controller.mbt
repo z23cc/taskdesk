@@ -270,8 +270,7 @@ pub fn SliceController::refresh_form(self : SliceController) -> Bool {
   guard self.feed.find(self.forms.task_of(form)) is Some(row) else {
     return false
   }
-  if self.host.driver().ime_model() is Some({ marked_start, .. }) &&
-    marked_start >= 0 {
+  if self.host.composing_form() == Some(form) {
     return false
   }
   self.forms.refresh(form, row)
@@ -373,14 +372,23 @@ pub fn SliceController::tick(
   let form = self.edit_form()
   let before = self.form_status(form)
   self.pump_forms(bridge_transport)
-  if self.feed.pump(list_transport, now_ms) {
-    self.rows_owed = true
-    if self.shell.status == "Connecting to TaskDesk..." ||
-      self.shell.status == "Refreshing GET /tasks..." {
-      self.shell.status = "Synced " +
-        self.feed.rows().length().to_string() +
-        " tasks"
+  match self.feed.pump(list_transport, now_ms) {
+    Loaded => {
+      self.rows_owed = true
+      match self.shell.status {
+        "Connecting to TaskDesk..."
+        | "Refreshing GET /tasks..."
+        | "Read tasks_list failed"
+        | "Access revoked" =>
+          self.shell.status = "Synced " +
+            self.feed.rows().length().to_string() +
+            " tasks"
+        _ => ()
+      }
     }
+    Failed => self.shell.status = "Read tasks_list failed"
+    AccessRevoked => self.shell.status = "Access revoked"
+    Waiting => ()
   }
   // Every tick, not only when a read lands: a draft that was dirty or
   // composing then may since have settled.
@@ -466,7 +474,7 @@ pub fn SliceController::state_json(self : SliceController) -> String {
     "dark": Json::boolean(self.shell.dark),
     "creating": Json::boolean(self.shell.creating),
     "confirming_delete": Json::string(self.shell.confirming.unwrap_or("")),
-    "status_line": Json::string(self.shell.status),
+    "status_line": Json::string(self.status_line()),
     "visible_rows": Json::array(
       self.filtered_rows().map(row => Json::string(row.id)),
     ),

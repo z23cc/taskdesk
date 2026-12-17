@@ -42,7 +42,7 @@ export function TaskDeskSlice() {
               label={() => stress() ? "Live tasks" : "100k stress"}
               onAction={() => setStress(!stress())} />
           </FocusScope>
-          <Text styleId={25} text="Search title or ID" />
+          <Text styleId={51} text="Search title or ID" />
           <Field form={search} pointer="/query" styleId={40} />
           <Box styleId={36}>
             <Button action="filter_all" styleId={45} label="All" onAction={handledByHost} />
@@ -82,7 +82,7 @@ export function TaskDeskSlice() {
             <Field form={edit} styleId={40} pointer="/needs_review" widget="checkbox" />
             <Text styleId={25} text="Audit note" />
             <SecretField form={edit} styleId={40} pointer="/audit_note" />
-            <Button action="submit_edit" styleId={22} label="Save Task" onAction={save} />
+            <Button action="submit_edit" styleId={43} label="Save Task" onAction={save} />
             <Box styleId={34}>
               <Button action="ask_delete" styleId={42} label="Delete Task" onAction={handledByHost} />
             </Box>
@@ -110,7 +110,7 @@ export function TaskDeskSlice() {
             <Field form={create} pointer="/needs_review" widget="checkbox" styleId={40} />
             <Text styleId={25} text="Audit note (write-only)" />
             <SecretField form={create} pointer="/audit_note" styleId={40} />
-            <Button action="submit_create" styleId={22} label="Create Task (POST)" onAction={handledByHost} />
+            <Button action="submit_create" styleId={44} label="Create Task (POST)" onAction={handledByHost} />
             <Button action="back_to_edit" styleId={22} label="Back to Edit" onAction={handledByHost} />
           </Box>
           <Show when="has_frozen">

@@ -14,6 +14,8 @@ priv struct ShellState {
   mut theme_h : Int32
   mut copy_h : Int32
   mut delete_h : Int32
+  mut save_h : Int32
+  mut create_h : Int32
   mut edit_pane_h : Int32
   mut create_pane_h : Int32
   mut ask_h : Int32
@@ -38,6 +40,8 @@ fn ShellState::new() -> ShellState {
     theme_h: 0,
     copy_h: 0,
     delete_h: 0,
+    save_h: 0,
+    create_h: 0,
     edit_pane_h: 0,
     create_pane_h: 0,
     ask_h: 0,
@@ -54,6 +58,8 @@ fn SliceController::mount_shell(self : SliceController) -> Unit {
   shell.theme_h = host.text_handle_by_style(STYLE_THEME_BUTTON).unwrap_or(0)
   shell.copy_h = host.text_handle_by_style(STYLE_COPY_BUTTON).unwrap_or(0)
   shell.delete_h = host.text_handle_by_style(STYLE_DELETE_BUTTON).unwrap_or(0)
+  shell.save_h = host.text_handle_by_style(STYLE_SAVE_BUTTON).unwrap_or(0)
+  shell.create_h = host.text_handle_by_style(STYLE_CREATE_BUTTON).unwrap_or(0)
   shell.edit_pane_h = host.box_handle_by_style(STYLE_EDIT_PANE).unwrap_or(0)
   shell.create_pane_h = host.box_handle_by_style(STYLE_CREATE_PANE).unwrap_or(0)
   shell.ask_h = host.box_handle_by_style(STYLE_DELETE_ASK).unwrap_or(0)
@@ -158,8 +164,19 @@ fn SliceController::filtered_rows(self : SliceController) -> Array[TaskRow] {
 }
 
 ///|
+fn SliceController::status_line(self : SliceController) -> String {
+  self.forms.write_block().unwrap_or(self.shell.status)
+}
+
+///|
 fn SliceController::shell_tick(self : SliceController) -> Bool {
   let shell = self.shell
+  let block = self.forms.write_block()
+  for action in [shell.save_h, shell.create_h] {
+    if action > 0 {
+      self.host.set_action_enabled(action, block is None) |> ignore
+    }
+  }
   if shell.delete_h > 0 {
     self.host.set_action_enabled(
       shell.delete_h,
@@ -174,10 +191,8 @@ fn SliceController::shell_tick(self : SliceController) -> Bool {
     self.rows_owed = true
   }
   let mut changed = false
-  // The top bar, sidebar controls and two bottom status lines take a
-  // fixed number of logical points. Keep at least one row at small sizes.
   let (_, viewport_h) = self.host.driver().viewport()
-  let height = (viewport_h - 245.0).max(44.0)
+  let height = (viewport_h - list_chrome_height()).max(1.0)
   if self.list_h > 0 &&
     shell.list_height != height &&
     self.host.set_vlist_viewport_height(self.list_h, height.to_double()) ==
@@ -185,10 +200,11 @@ fn SliceController::shell_tick(self : SliceController) -> Bool {
     shell.list_height = height
     changed = true
   }
+  let status = block.unwrap_or(shell.status)
   if shell.footer_h > 0 &&
-    shell.status != shell.shown_status &&
-    self.host.nb_rt_set_text(shell.footer_h, shell.status) == @runtime_abi.OK {
-    shell.shown_status = shell.status
+    status != shell.shown_status &&
+    self.host.nb_rt_set_text(shell.footer_h, status) == @runtime_abi.OK {
+    shell.shown_status = status
     changed = true
   }
   changed
@@ -231,7 +247,9 @@ fn SliceController::frozen_form(self : SliceController) -> Int32? {
 
 ///|
 fn SliceController::can_replace_edit(self : SliceController) -> Bool {
-  match self.form_status(self.edit_form()) {
+  let edit = self.edit_form()
+  guard self.host.composing_form() != Some(edit) else { return false }
+  match self.form_status(edit) {
     Some(st) =>
       !st.dirty &&
       !st.secret_has_value &&
@@ -247,8 +265,7 @@ fn SliceController::can_delete(self : SliceController) -> Bool {
   !self.shell.creating &&
   !self.stress &&
   self.can_replace_edit() &&
-  !self.writes_in_flight() &&
-  self.frozen_form() is None
+  self.forms.write_block() is None
 }
 
 ///|
@@ -267,14 +284,11 @@ fn SliceController::submit_shell_form(
   form : Int32,
   label : String,
 ) -> Unit {
-  guard form > 0 && self.frozen_form() is None && !self.writes_in_flight() else {
-    return
-  }
+  guard form > 0 else { return }
   let rc = @runtime_abi.FormPort::submit_form(self.forms, form)
-  if rc == @runtime_abi.OK {
+  if rc == @runtime_abi.OK && self.forms.in_flight(form) {
     self.shell.pending.insert(form)
-    self.shell.status = label + " in flight..."
-  } else {
+  } else if rc != @runtime_abi.OK {
     self.shell.status = "Could not submit " + label + "; check the fields"
   }
 }
@@ -355,7 +369,8 @@ fn SliceController::settle_shell_forms(self : SliceController) -> Unit {
     guard self.forms.submit_result(form) is Some(result) else { continue }
     self.shell.pending.remove(form)
     match result.outcome {
-      Committed(receipt) => self.apply_write_receipt(form, receipt)
+      Committed(receipt) =>
+        self.apply_write_receipt(form, result.intent_id, receipt)
       Reconciled => {
         self.shell.status = "Marked the write reconciled"
         self.feed.request()
@@ -383,17 +398,15 @@ fn SliceController::settle_shell_forms(self : SliceController) -> Unit {
 fn SliceController::apply_write_receipt(
   self : SliceController,
   form : Int32,
+  intent_id : UInt64,
   receipt : @runtime_bridge.BridgeReceipt,
 ) -> Unit {
   let seq = receipt.received_at_seq.to_string()
   match receipt.op_name {
     CREATE_OP => {
-      // The bridge keeps later edits dirty after a commit. Marked text is
-      // still owned by the host and hasn't been forwarded into that draft.
-      let composing = self.shell.creating &&
-        self.host.driver().ime_model() is Some({ marked_start, .. }) &&
-        marked_start >= 0
-      let reset = !composing && self.forms.reset_committed_create(form)
+      self.shell.status = "Created task (receipt #" + seq + ")"
+      let reset = self.host.composing_form() != Some(form) &&
+        self.forms.reset_committed_create(form, intent_id)
       if parse_task_item(receipt.output) is Some(row) {
         self.shell.status = "Created " + row.id + " (receipt #" + seq + ")"
         if reset &&

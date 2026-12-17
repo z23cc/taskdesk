@@ -6,6 +6,14 @@
 // read is on the wire cost exactly one more read after it lands.
 
 ///|
+pub(all) enum ListReadOutcome {
+  Waiting
+  Loaded
+  Failed
+  AccessRevoked
+}
+
+///|
 pub struct TaskListFeed {
   priv route : @transport.OpRoute
   priv credentials : @transport.Credentials
@@ -108,13 +116,12 @@ fn retry_delay_ms(failures : Int32) -> UInt64 {
 }
 
 ///|
-/// Starts an owed read and polls the one on the wire. Returns `true` when a
-/// new list landed.
+/// Starts an owed read and reports the outcome of a completion.
 pub fn TaskListFeed::pump(
   self : TaskListFeed,
   transport : &@transport.HttpTransport,
   now_ms : UInt64,
-) -> Bool {
+) -> ListReadOutcome {
   if self.in_flight is None && self.wanted && now_ms >= self.not_before_ms {
     match self.route.project(Json::object(Map([]))) {
       Ok(request) => {
@@ -127,13 +134,13 @@ pub fn TaskListFeed::pump(
       Err(_) => {
         self.wanted = false
         self.last_error = "tasks_list does not project"
-        return false
+        return Failed
       }
     }
   }
-  guard self.in_flight is Some(job) else { return false }
+  guard self.in_flight is Some(job) else { return Waiting }
   guard transport.poll([job]) is Some((ticket, result)) && ticket == job.0 else {
-    return false
+    return Waiting
   }
   self.in_flight = None
   let failed = (reason : String) => {
@@ -141,7 +148,7 @@ pub fn TaskListFeed::pump(
     self.last_error = reason
     self.wanted = true
     self.not_before_ms = now_ms + retry_delay_ms(self.failures)
-    false
+    Failed
   }
   match result {
     Ok({ status: 200, body, }) =>
@@ -151,7 +158,7 @@ pub fn TaskListFeed::pump(
           self.loads = self.loads + 1
           self.failures = 0
           self.last_error = ""
-          true
+          Loaded
         }
         _ => failed("tasks_list reply is not JSON")
       }
@@ -161,7 +168,7 @@ pub fn TaskListFeed::pump(
       self.failures = self.failures + 1
       self.last_error = "tasks_list HTTP \{status}"
       self.wanted = false
-      false
+      AccessRevoked
     }
     Ok({ status, .. }) => failed("tasks_list HTTP \{status}")
     Err(error) => failed(error.reason())

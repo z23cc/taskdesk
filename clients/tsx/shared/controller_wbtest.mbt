@@ -3,6 +3,7 @@
 /// `tasks_update` form, opened empty, and the task list.
 priv struct MountBundle {
   host : Ref[@runtime_abi.RuntimeHost?]
+  compose_op : String?
   mut list_h : Int32
 }
 
@@ -14,10 +15,32 @@ impl @runtime_abi.BundlePort for MountBundle with fn load(_, _) {
 ///|
 impl @runtime_abi.BundlePort for MountBundle with fn mount(self, scope, node) {
   guard self.host.val is Some(host) else { return -1 }
-  let form = host.nb_rt_open_form(EDIT_OP, "", "{}")
-  guard form > 0 else { return form }
-  for op in [CREATE_OP, DELETE_OP, SEARCH_OP] {
-    guard host.nb_rt_open_form(op, "", "{}") > 0 else { return -1 }
+  for op in [EDIT_OP, CREATE_OP, DELETE_OP, SEARCH_OP] {
+    let form = host.nb_rt_open_form(op, "", "{}")
+    guard form > 0 else { return form }
+    if self.compose_op == Some(op) {
+      let pointer = if op == SEARCH_OP { "/query" } else { "/title" }
+      guard host.nb_rt_bind_field(
+          scope,
+          node,
+          form,
+          pointer,
+          @runtime_abi.WIDGET_TEXT,
+        ) >
+        0 else {
+        return -1
+      }
+    }
+  }
+  for
+    (key, style, label, action) in [
+      (91, STYLE_SAVE_BUTTON, "Save Task", "submit_edit"),
+      (92, STYLE_CREATE_BUTTON, "Create Task (POST)", "submit_create"),
+    ] {
+    let button = host.nb_rt_create_text(scope, node, key, 0, label, style)
+    guard host.nb_rt_register_action(scope, button, action) > 0 else {
+      return -1
+    }
   }
   guard host.nb_rt_create_text(scope, node, 8, 0, "Select a task", 24) > 0 else {
     return -1
@@ -71,7 +94,7 @@ priv struct Rig {
 
 ///|
 /// A mounted controller whose list has landed once with `rows`.
-fn Rig::new(rows : Array[TaskRow]) -> Rig raise {
+fn Rig::new(rows : Array[TaskRow], compose_op? : String) -> Rig raise {
   let bridge = @runtime_bridge.RuntimeBridge::new(
     identity=@headless.IntentScope::new(
       service_origin="taskdesk-test",
@@ -95,7 +118,7 @@ fn Rig::new(rows : Array[TaskRow]) -> Rig raise {
     forms~,
   )
   register_styles(host)
-  let bundle = { host: Ref(Some(host)), list_h: 0, }
+  let bundle = { host: Ref(Some(host)), compose_op, list_h: 0, }
   assert_eq(host.load(bundle, row_templates), 0)
   assert_eq(host.mount(), 0)
   let ctl = SliceController::new(
@@ -648,4 +671,149 @@ test "a private-only create error shows a complete rejection message" {
   rig.tick()
   assert_false(rig.ctl.shell.pending.contains(create))
   assert_eq(rig.ctl.shell.status, "Server rejected the write")
+}
+
+///|
+test "create receipt distinguishes search, edit and create composition" {
+  let previous = task_fixture()
+  let created = { ..previous, id: "tsk_new", title: "First title", }
+  for op in [SEARCH_OP, EDIT_OP, CREATE_OP] {
+    let rig = Rig::new([previous], compose_op=op)
+    let host = rig.ctl.host()
+    let driver = host.driver()
+    let scene = driver.scene()
+    let shaper = @engine.DeterministicMetricsShaper::new()
+    rig.ctl.on_selected(previous.id)
+    rig.ctl.on_shell_action("new_task")
+    let create = rig.ctl.operation_form(CREATE_OP)
+    if op == CREATE_OP {
+      host.flush(shaper) |> ignore
+      let field = scene.children_ids(scene.root_id())[0]
+      let r = scene.abs_rect(field).unwrap()
+      driver.push_pointer(r.x + 1.0, r.y + 1.0, Down)
+      driver.push_pointer(r.x + 1.0, r.y + 1.0, Up)
+      assert_true(driver.push_key(@signal.KeyInput::text(created.title)) is L1)
+      assert_eq(host.dispatch_pending(), 0)
+      assert_eq(rig.port.read_field(create, "/title"), created.title)
+    } else {
+      rig.port.write_field(create, "/title", created.title)
+    }
+    rig.ctl.on_shell_action("submit_create")
+    rig.tick()
+    assert_true(rig.port.status(create).in_flight)
+    if op == EDIT_OP {
+      rig.ctl.on_shell_action("back_to_edit")
+    }
+    host.flush(shaper) |> ignore
+    let field = scene.children_ids(scene.root_id())[0]
+    let r = scene.abs_rect(field).unwrap()
+    driver.push_pointer(r.x + 1.0, r.y + 1.0, Down)
+    driver.push_pointer(r.x + 1.0, r.y + 1.0, Up)
+    assert_eq(scene.focused_id(), field)
+    let session = driver.ime_session()
+    assert_true(driver.push_ime_marked("ni", session~))
+    assert_eq(host.dispatch_pending(), 0)
+    assert_eq(
+      host.composing_form(),
+      Some(
+        if op == SEARCH_OP {
+          rig.ctl.forms.search_form
+        } else {
+          rig.ctl.operation_form(op)
+        },
+      ),
+    )
+    rig.bridge_wire.reply(
+      @transport.FakeReply::ok(task_json(created), status=201),
+    )
+    rig.tick()
+    assert_eq(driver.ime_session(), session, msg=op)
+    assert_true(driver.ime_model().unwrap().marked_start >= 0)
+    assert_eq(
+      rig.port.read_field(create, "/title"),
+      if op == CREATE_OP {
+        created.title
+      } else {
+        ""
+      },
+    )
+    assert_eq(
+      rig.ctl.selected(),
+      if op == SEARCH_OP {
+        created.id
+      } else {
+        previous.id
+      },
+    )
+    assert_eq(rig.ctl.shell.creating, op == CREATE_OP)
+    assert_true(driver.push_ime_commit("你", session~))
+    assert_eq(host.dispatch_pending(), 0)
+    match op {
+      SEARCH_OP => assert_eq(rig.ctl.forms.search(), "你")
+      EDIT_OP =>
+        assert_true(rig.port.read_field(rig.form, "/title").contains("你"))
+      _ => assert_true(rig.port.read_field(create, "/title").contains("你"))
+    }
+  }
+}
+
+///|
+test "one in-flight or frozen write disables both submit buttons and explains the lock" {
+  let row = task_fixture()
+  let rig = Rig::new([row])
+  rig.ctl.on_selected(row.id)
+  rig.ctl.on_shell_action("new_task")
+  let create = rig.ctl.operation_form(CREATE_OP)
+  rig.port.write_field(create, "/title", "Create before saving")
+  rig.ctl.on_shell_action("submit_create")
+  rig.tick()
+  let scene = rig.ctl.host().driver().scene()
+  let disabled = key => {
+    (scene.control_flags_of(scene.find_by_key(key)) & @engine.ctrl_disabled) !=
+    0U
+  }
+  assert_true(disabled(91UL) && disabled(92UL))
+  assert_true(rig.ctl.status_line().contains("Create task is in flight"))
+  rig.ctl.on_shell_action("back_to_edit")
+  rig.port.write_field(rig.form, "/title", "Unsaved edit")
+  assert_eq(rig.port.submit_form(rig.form), @runtime_abi.OK)
+  rig.tick()
+  assert_eq(rig.bridge_wire.requests.length(), 1)
+  rig.bridge_wire.completion = Some(Err(Lost(reason="connection closed")))
+  rig.tick()
+  assert_true(disabled(91UL) && disabled(92UL))
+  assert_true(rig.ctl.status_line().contains("Create task is frozen"))
+  rig.ctl.on_shell_action("new_task")
+  rig.ctl.on_shell_action("submit_create")
+  assert_true(rig.ctl.status_line().contains("Create task is frozen"))
+  assert_eq(rig.port.submit_form(rig.form), @runtime_abi.OK)
+  rig.tick()
+  assert_eq(rig.bridge_wire.requests.length(), 1)
+  assert_eq(rig.port.read_field(rig.form, "/title"), "Unsaved edit")
+  rig.ctl.on_shell_action("abandon_frozen")
+  rig.tick()
+  assert_false(disabled(91UL) || disabled(92UL))
+  assert_eq(rig.ctl.status_line(), "Abandoned the write")
+}
+
+///|
+test "manual list refresh explains errors including identical errors on later requests" {
+  let row = task_fixture()
+  let rig = Rig::new([row])
+  for
+    (code, message) in [
+      (500, "Read tasks_list failed"),
+      (500, "Read tasks_list failed"),
+      (401, "Access revoked"),
+      (403, "Access revoked"),
+    ] {
+    rig.now = rig.now + 2_001UL
+    rig.ctl.on_shell_action("refresh_tasks")
+    assert_eq(rig.ctl.status_line(), "Refreshing GET /tasks...")
+    rig.tick()
+    rig.list_wire.reply(@transport.FakeReply::ok({}, status=code))
+    rig.tick()
+    assert_eq(rig.ctl.status_line(), message)
+  }
+  assert_false(rig.ctl.feed().active())
 }

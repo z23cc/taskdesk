@@ -1402,11 +1402,15 @@ fn Rig::scenario_list_shell(self : Rig) -> Unit raise {
   assert_true(scene.text_of(search_label).unwrap().1.color != original)
   self.press("Light")
   assert_eq(scene.text_of(search_label).unwrap().1.color, original)
+  self.assert_list_shell_fits()
   let before = self.list_node().presented_rect.h
-  self.send([Signal(1U, 0UL, ViewportChanged(1120, 640, 1.0))])
+  self.send([Signal(1U, 0UL, ViewportChanged(1120, 480, 1.0))])
   self.wait("shorter list after window resize", 10_000UL, () => {
     self.list_node().presented_rect.h < before
   })
+  self.assert_list_shell_fits()
+  self.send([Signal(1U, 0UL, ViewportChanged(1120, 720, 1.0))])
+  self.step()
   self.press("Delete Task")
   assert_true(ctl.feed().find(created.id) is Some(_))
   self.press("Cancel")
@@ -1423,6 +1427,28 @@ fn Rig::scenario_list_shell(self : Rig) -> Unit raise {
     "task": created.id,
     "search_filter_theme_delete_resize_refresh": true,
   })
+}
+
+///|
+fn Rig::assert_list_shell_fits(self : Rig) -> Unit raise {
+  let (width, height) = self.app.host.driver().viewport()
+  let commands = self.find_text("Commands").unwrap().presented_rect
+  let footer = self.find_text("Showing Blocked tasks").unwrap().presented_rect
+  assert_true(
+    commands.y + commands.h <= footer.y,
+    msg="Commands overlaps the status line at height " + height.to_string(),
+  )
+  for rect in [commands, footer] {
+    assert_true(
+      rect.w > 0.0 &&
+      rect.h > 0.0 &&
+      rect.x >= 0.0 &&
+      rect.y >= 0.0 &&
+      rect.x + rect.w <= width &&
+      rect.y + rect.h <= height,
+      msg="List controls or status line extend beyond the viewport",
+    )
+  }
 }
 
 ///|

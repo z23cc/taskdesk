@@ -717,12 +717,27 @@ async function verifyListShell(page, { wait, press, click, typeKeys, axSet, stat
   await wait("the dark palette on the surface", `__taskdesk.state().dark && ${pixel} !== ${JSON.stringify(light)}`);
   await press("Light");
   await wait("the light palette restored", `!__taskdesk.state().dark && ${pixel} === ${JSON.stringify(light)}`);
+  const layout = `(() => {
+    const commands = __b3.rect(__b3.button("Commands"));
+    const footer = __b3.rect(__b3.byLabel("Showing Blocked tasks"));
+    const { width, height } = document.querySelector("#surface").getBoundingClientRect();
+    const inside = r => r.w > 0 && r.h > 0 && r.x >= 0 && r.y >= 0 &&
+      r.x + r.w <= width && r.y + r.h <= height;
+    return { commands, footer, width, height,
+      fits: inside(commands) && inside(footer) && commands.y + commands.h <= footer.y };
+  })()`;
+  async function checkLayout() {
+    const measured = await ev(layout);
+    if (!measured.fits) throw new Error(`Commands and footer layout: ${JSON.stringify(measured)}`);
+  }
+  await checkLayout();
   const height = (await state()).list_height;
-  await ev(`(() => {
-    const canvas = document.querySelector("#surface");
-    canvas.style.height = (canvas.getBoundingClientRect().height - 80) + "px";
-  })()`);
+  await ev('document.querySelector("#surface").style.height = "480px"');
   await wait("shorter list after viewport resize", `__taskdesk.state().list_height < ${height}`);
+  await wait("the resized list layout to reach accessibility", `${layout}.fits`);
+  await checkLayout();
+  await ev('document.querySelector("#surface").style.removeProperty("height")');
+  await wait("default viewport restored", `__taskdesk.state().list_height === ${height}`);
 
   await press("Delete Task");
   if ((await state()).confirming_delete !== created.id) throw new Error("delete did not ask for confirmation");

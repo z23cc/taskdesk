@@ -40,6 +40,54 @@ const STYLE_COPY_BUTTON = 39
 const STYLE_DELETE_BUTTON = 42
 
 ///|
+const STYLE_SAVE_BUTTON = 43
+
+///|
+const STYLE_CREATE_BUTTON = 44
+
+///|
+const SHELL_GAP : Float = 6.0
+
+///|
+const SPLIT_PADDING : Float = 12.0
+
+///|
+const SIDEBAR_PADDING : Float = 8.0
+
+///|
+const TOOLBAR_HEIGHT : Float = 44.0
+
+///|
+const FOOTER_HEIGHT : Float = 32.0
+
+///|
+const SSE_BANNER_HEIGHT : Float = 28.0
+
+///|
+const ACTION_HEIGHT : Float = 28.0
+
+///|
+const FIELD_HEIGHT : Float = 24.0
+
+///|
+const SEARCH_LABEL_HEIGHT : Float = 16.0
+
+///|
+fn list_chrome_height() -> Float {
+  let window_chrome = TOOLBAR_HEIGHT +
+    FOOTER_HEIGHT +
+    SSE_BANNER_HEIGHT +
+    2.0 * SHELL_GAP
+  // The sidebar has five gaps between Stress, search label, search input,
+  // filters, the list and Commands. Each action row has the same height.
+  let sidebar_chrome = SEARCH_LABEL_HEIGHT +
+    FIELD_HEIGHT +
+    3.0 * ACTION_HEIGHT +
+    5.0 * SHELL_GAP
+  window_chrome + sidebar_chrome + 2.0 * (SPLIT_PADDING + SIDEBAR_PADDING)
+}
+
+///|
 fn text_style(size : Float, color : @nb.Color) -> @engine.TextStyle {
   { ..@engine.TextStyle::default(), font_size_pt: size, color, }
 }
@@ -123,10 +171,10 @@ pub fn register_styles(
   } else {
     @nb.Color::rgb(236, 253, 245)
   }
-  let column = { ..base, direction: Column, gap: 6.0, }
+  let column = { ..base, direction: Column, gap: SHELL_GAP, }
   let row = { ..base, direction: Row, gap: 10.0, align_items: Center, }
   let button : @runtime_abi.StyleSpec = {
-    layout: pad(base, 6.0),
+    layout: pad(base.with_h(Pt(ACTION_HEIGHT)), 6.0),
     paint: panel(button_bg),
     text: text_style(13.0, accent),
   }
@@ -169,7 +217,7 @@ pub fn register_styles(
       {
         layout: pad(
           { ..row, align_items: Start, gap: 16.0, flex_grow: 1.0, },
-          12.0,
+          SPLIT_PADDING,
         ),
         paint: None,
         text: text_style(14.0, ink),
@@ -178,7 +226,7 @@ pub fn register_styles(
     (
       21,
       {
-        layout: pad({ ..column, flex_grow: 1.0, }, 8.0),
+        layout: pad({ ..column, flex_grow: 1.0, }, SIDEBAR_PADDING),
         paint: panel(sidebar),
         text: text_style(14.0, ink),
       },
@@ -201,7 +249,7 @@ pub fn register_styles(
     (
       STYLE_BANNER,
       {
-        layout: pad(base, 6.0),
+        layout: pad(base.with_h(Pt(SSE_BANNER_HEIGHT)), 6.0),
         paint: panel(sse_bg),
         text: text_style(12.0, sse),
       },
@@ -214,7 +262,14 @@ pub fn register_styles(
         text: text_style(14.0, ink),
       },
     ),
-    (29, { layout: pad(row, 8.0), paint: None, text: text_style(14.0, ink), }),
+    (
+      29,
+      {
+        layout: pad(row.with_h(Pt(TOOLBAR_HEIGHT)), 8.0),
+        paint: None,
+        text: text_style(14.0, ink),
+      },
+    ),
     (
       30,
       {
@@ -233,27 +288,41 @@ pub fn register_styles(
     (
       36,
       {
-        layout: { ..row, gap: 5.0, },
+        layout: { ..row.with_h(Pt(ACTION_HEIGHT)), gap: 5.0, },
         paint: None,
         text: text_style(14.0, ink),
       },
     ),
     (
       STYLE_STATUS_LINE,
-      { layout: pad(base, 8.0), paint: None, text: text_style(12.0, muted), },
+      {
+        layout: pad(base.with_h(Pt(FOOTER_HEIGHT)), 8.0),
+        paint: None,
+        text: text_style(12.0, muted),
+      },
     ),
     (STYLE_THEME_BUTTON, button),
     (STYLE_COPY_BUTTON, button),
     (
       40,
       {
-        layout: pad(base.with_h(Pt(24.0)), 3.0),
+        layout: pad(base.with_h(Pt(FIELD_HEIGHT)), 3.0),
         paint: panel(surface),
         text: text_style(14.0, ink),
       },
     ),
+    (
+      51,
+      {
+        layout: base.with_h(Pt(SEARCH_LABEL_HEIGHT)),
+        paint: None,
+        text: text_style(11.0, muted),
+      },
+    ),
   ]
   entries.push((STYLE_DELETE_BUTTON, button))
+  entries.push((STYLE_SAVE_BUTTON, button))
+  entries.push((STYLE_CREATE_BUTTON, button))
   for index, status in ["all", "open", "in_progress", "blocked", "done"] {
     let style = if filter == status {
       { ..button, paint: panel(selected), }

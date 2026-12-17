@@ -165,10 +165,14 @@ pub fn TaskForms::retarget(
 }
 
 ///|
-fn TaskForms::reset_committed_create(self : TaskForms, form : Int32) -> Bool {
+fn TaskForms::reset_committed_create(
+  self : TaskForms,
+  form : Int32,
+  intent_id : UInt64,
+) -> Bool {
   guard self.slots.get(form) is Some(slot) &&
-    self.bridge.form_status(slot.bridge_h)
-    is Some({ dirty: false, secret_has_value: false, .. }) else {
+    slot.op_name == CREATE_OP &&
+    self.bridge.is_committed_draft(slot.bridge_h, intent_id) else {
     return false
   }
   let next = self.bridge.open_form(CREATE_OP, "", create_seed())
@@ -184,6 +188,31 @@ fn TaskForms::submit_result(
   form : Int32,
 ) -> @runtime_bridge.BridgeSubmitResult? {
   self.bridge.submit_result(self.bridge_h(form))
+}
+
+///|
+fn TaskForms::write_block(self : TaskForms) -> String? {
+  for _, slot in self.slots {
+    guard self.bridge.form_status(slot.bridge_h) is Some(status) else {
+      continue
+    }
+    let label = match slot.op_name {
+      CREATE_OP => "Create task"
+      DELETE_OP => "Delete task"
+      _ => "Save task"
+    }
+    if status.has_frozen {
+      return Some(
+        label + " is frozen. Replay, reconcile or abandon it before submitting.",
+      )
+    }
+    if status.in_flight {
+      return Some(
+        label + " is in flight. Wait for it to finish before submitting.",
+      )
+    }
+  }
+  None
 }
 
 ///|
@@ -439,9 +468,7 @@ pub impl @runtime_abi.FormPort for TaskForms with fn submit_form(self, form) {
   guard slot.task_id != "" || slot.op_name == CREATE_OP else {
     return @runtime_abi.OK
   }
-  guard !self.slots.iter().any(entry => entry.0 != form && self.pinned(entry.0)) else {
-    return @runtime_abi.OK
-  }
+  guard self.write_block() is None else { return @runtime_abi.OK }
   self.bridge.submit_form(slot.bridge_h, (self.clock)())
 }
 
