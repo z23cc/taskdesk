@@ -200,7 +200,7 @@ pub fn SliceController::on_selected(
     self.select_key(key)
     if !self.stress && self.feed.find(key) is Some(row) {
       self.show_create(false)
-      self.shell.interaction_notice = Some(
+      self.shell.record_interaction_notice(
         "Selected " +
         row.id +
         " (r" +
@@ -249,6 +249,15 @@ pub fn SliceController::pump_forms(
   self : SliceController,
   transport : &@transport.HttpTransport,
 ) -> Unit {
+  self.advance_forms(transport)
+  self.settle_shell_forms()
+}
+
+///|
+fn SliceController::advance_forms(
+  self : SliceController,
+  transport : &@transport.HttpTransport,
+) -> Unit {
   let flying = self
     .write_forms()
     .filter(form => form > 0 && self.forms.in_flight(form))
@@ -259,7 +268,6 @@ pub fn SliceController::pump_forms(
   if flying.iter().any(form => !self.forms.in_flight(form)) {
     self.feed.request()
   }
-  self.settle_shell_forms()
 }
 
 ///|
@@ -373,18 +381,21 @@ pub fn SliceController::tick(
   // shows or hides the recovery buttons: that needs a frame too.
   let form = self.edit_form()
   let before = self.form_status(form)
-  self.pump_forms(bridge_transport)
+  self.advance_forms(bridge_transport)
   match self.feed.pump(list_transport, now_ms) {
     Loaded => {
       self.rows_owed = true
-      self.shell.read_notice = "Synced " +
-        self.feed.rows().length().to_string() +
-        " tasks"
+      self.shell.record_read_notice(
+        "Synced " + self.feed.rows().length().to_string() + " tasks",
+      )
     }
-    Failed => self.shell.read_notice = "Read tasks_list failed"
-    AccessRevoked => self.shell.read_notice = "Access revoked"
+    Failed => self.shell.record_read_notice("Read tasks_list failed")
+    AccessRevoked => self.shell.record_read_notice("Access revoked")
     Waiting => ()
   }
+  // Publish writes last when both transports settle in this tick, so the
+  // write receipt has a chance to be shown before a later list result.
+  self.settle_shell_forms()
   // Every tick, not only when a read lands: a draft that was dirty or
   // composing then may since have settled.
   let reloaded = self.refresh_form()

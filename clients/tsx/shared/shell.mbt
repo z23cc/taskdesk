@@ -1,13 +1,27 @@
 ///|
+priv struct FooterNotice {
+  seq : UInt64
+  text : String
+}
+
+///|
+priv struct WriteRefusal {
+  intent : UInt64
+  notice : FooterNotice
+}
+
+///|
 priv struct ShellState {
   mut creating : Bool
   mut confirming : String?
   mut filter : String
   mut query : String
   mut dark : Bool
-  mut read_notice : String
-  mut write_notice : String?
-  mut interaction_notice : String?
+  mut notice_seq : UInt64
+  mut read_notice : FooterNotice
+  mut write_notice : FooterNotice?
+  mut interaction_notice : FooterNotice?
+  refusals : Map[Int32, WriteRefusal]
   mut shown_status : String
   mut list_height : Float
   mut mcp_command : String?
@@ -33,9 +47,11 @@ fn ShellState::new() -> ShellState {
     filter: "all",
     query: "",
     dark: false,
-    read_notice: "Connecting to TaskDesk...",
+    notice_seq: 0UL,
+    read_notice: { seq: 0UL, text: "Connecting to TaskDesk...", },
     write_notice: None,
     interaction_notice: None,
+    refusals: Map([]),
     shown_status: "",
     list_height: 0.0,
     mcp_command: None,
@@ -120,7 +136,7 @@ fn SliceController::sync_copy_button(self : SliceController) -> Unit {
 fn SliceController::copy_mcp(self : SliceController) -> Unit {
   guard self.shell.mcp_command is Some(command) else { return }
   (self.shell.copy)(command, success => {
-    self.shell.interaction_notice = Some(
+    self.shell.record_interaction_notice(
       if success {
         "Copied to the clipboard: " + command
       } else {
@@ -161,7 +177,7 @@ fn SliceController::set_filter(self : SliceController, filter : String) -> Unit 
     "done" => "Done"
     _ => "All"
   }
-  self.shell.interaction_notice = Some("Showing " + name + " tasks")
+  self.shell.record_interaction_notice("Showing " + name + " tasks")
 }
 
 ///|
@@ -171,14 +187,35 @@ fn SliceController::filtered_rows(self : SliceController) -> Array[TaskRow] {
 
 ///|
 fn SliceController::status_line(self : SliceController) -> String {
-  // A blocked write takes priority. Local actions can show their own feedback
-  // until a write settles. Background reads only update the fallback notice.
-  let shell = self.shell
-  match
-    (self.forms.write_block(), shell.interaction_notice, shell.write_notice) {
-    (Some(notice), _, _) | (_, Some(notice), _) | (_, _, Some(notice)) => notice
-    _ => shell.read_notice
+  if self.forms.write_block() is Some(block) {
+    return block
   }
+  let shell = self.shell
+  // A refusal belongs to the form's current intent. An unresolved refusal
+  // outranks ordinary feedback, which is shown in publication order.
+  let mut unresolved : FooterNotice? = None
+  for form, refusal in shell.refusals {
+    if self.forms.submit_result(form) is Some(result) &&
+      result.intent_id == refusal.intent &&
+      result.outcome is Refused(reason~, ..) &&
+      (
+        reason != RevisionConflict ||
+        self.form_status(form) is Some({ has_conflict: true, .. })
+      ) &&
+      refusal.notice.seq > unresolved.map_or(0UL, notice => notice.seq) {
+      unresolved = Some(refusal.notice)
+    }
+  }
+  if unresolved is Some(notice) {
+    return notice.text
+  }
+  let mut latest = shell.read_notice
+  for candidate in [shell.write_notice, shell.interaction_notice] {
+    if candidate is Some(notice) && notice.seq > latest.seq {
+      latest = notice
+    }
+  }
+  latest.text
 }
 
 ///|
@@ -316,7 +353,7 @@ fn SliceController::confirm_delete(self : SliceController) -> Unit {
   guard self.can_delete() &&
     id == self.forms.task_of(self.edit_form()) &&
     self.feed.find(id) is Some(row) else {
-    self.shell.interaction_notice = Some("Task changed; deletion cancelled")
+    self.shell.record_interaction_notice("Task changed; deletion cancelled")
     return
   }
   let form = self.operation_form(DELETE_OP)
@@ -332,8 +369,7 @@ pub fn SliceController::on_shell_action(
 ) -> Unit {
   match action {
     "refresh_tasks" => {
-      self.shell.interaction_notice = None
-      self.shell.read_notice = "Refreshing GET /tasks..."
+      self.shell.record_read_notice("Refreshing GET /tasks...")
       self.feed.request()
     }
     "new_task" => self.show_create(true)
@@ -344,13 +380,13 @@ pub fn SliceController::on_shell_action(
       if self.can_delete() &&
         self.feed.find(self.forms.task_of(self.edit_form())) is Some(row) {
         self.shell.confirming = Some(row.id)
-        self.shell.interaction_notice = Some("Confirm deleting " + row.id + "?")
+        self.shell.record_interaction_notice("Confirm deleting " + row.id + "?")
         self.sync_panes()
       }
     "confirm_delete" => self.confirm_delete()
     "cancel_delete" => {
       self.shell.confirming = None
-      self.shell.interaction_notice = Some("Delete cancelled")
+      self.shell.record_interaction_notice("Delete cancelled")
       self.sync_panes()
     }
     "copy_mcp" => self.copy_mcp()
@@ -380,9 +416,27 @@ pub fn SliceController::on_shell_action(
 }
 
 ///|
-fn ShellState::record_write_notice(self : ShellState, notice : String) -> Unit {
-  self.write_notice = Some(notice)
-  self.interaction_notice = None
+fn ShellState::next_notice(self : ShellState, text : String) -> FooterNotice {
+  self.notice_seq = self.notice_seq + 1UL
+  { seq: self.notice_seq, text, }
+}
+
+///|
+fn ShellState::record_read_notice(self : ShellState, text : String) -> Unit {
+  self.read_notice = self.next_notice(text)
+}
+
+///|
+fn ShellState::record_interaction_notice(
+  self : ShellState,
+  text : String,
+) -> Unit {
+  self.interaction_notice = Some(self.next_notice(text))
+}
+
+///|
+fn ShellState::record_write_notice(self : ShellState, text : String) -> Unit {
+  self.write_notice = Some(self.next_notice(text))
 }
 
 ///|
@@ -390,6 +444,7 @@ fn SliceController::settle_shell_forms(self : SliceController) -> Unit {
   for form in self.shell.pending.iter().collect() {
     guard self.forms.submit_result(form) is Some(result) else { continue }
     self.shell.pending.remove(form)
+    self.shell.refusals.remove(form)
     match result.outcome {
       Committed(receipt) =>
         self.apply_write_receipt(form, result.intent_id, receipt)
@@ -401,19 +456,23 @@ fn SliceController::settle_shell_forms(self : SliceController) -> Unit {
         self.shell.record_write_notice("Write settled; receipt unavailable")
         self.feed.request()
       }
-      Refused(reason~, category~, field_errors~) =>
-        self.shell.record_write_notice(
-          match (reason, category) {
-            (InvalidFields, _) if !field_errors.is_empty() =>
-              "Server rejected the write at " +
-              field_errors.map(error => error.0).join(", ")
-            (RevisionConflict, _) => "Task changed on the server"
-            (AccessRevoked, _) => "Access revoked"
-            (Abandoned, _) => "Abandoned the write"
-            (_, Some(NotFound)) => "Task no longer exists"
-            _ => "Server rejected the write"
-          },
-        )
+      Refused(reason=Abandoned, ..) =>
+        self.shell.record_write_notice("Abandoned the write")
+      Refused(reason~, category~, field_errors~) => {
+        let text = match (reason, category) {
+          (InvalidFields, _) if !field_errors.is_empty() =>
+            "Server rejected the write at " +
+            field_errors.map(error => error.0).join(", ")
+          (RevisionConflict, _) => "Task changed on the server"
+          (AccessRevoked, _) => "Access revoked"
+          (_, Some(NotFound)) => "Task no longer exists"
+          _ => "Server rejected the write"
+        }
+        self.shell.refusals[form] = {
+          intent: result.intent_id,
+          notice: self.shell.next_notice(text),
+        }
+      }
     }
   }
 }

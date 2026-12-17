@@ -833,7 +833,7 @@ test "failed save followed by a successful automatic list read" {
   assert_eq(rig.ctl.status_line(), "Access revoked")
   rig.list_wire.reply(@transport.FakeReply::ok({ "items": [task_json(row)] }))
   rig.tick()
-  assert_eq(rig.ctl.shell.read_notice, "Synced 1 tasks")
+  assert_eq(rig.ctl.shell.read_notice.text, "Synced 1 tasks")
   assert_eq(rig.ctl.status_line(), "Access revoked")
   assert_true(rig.port.status(rig.form).dirty)
 }
@@ -851,7 +851,7 @@ test "failed save and concurrent read in one tick" {
   rig.bridge_wire.reply(@transport.FakeReply::ok({}, status=403))
   rig.list_wire.reply(@transport.FakeReply::ok({ "items": [task_json(row)] }))
   rig.tick()
-  assert_eq(rig.ctl.shell.read_notice, "Synced 1 tasks")
+  assert_eq(rig.ctl.shell.read_notice.text, "Synced 1 tasks")
   assert_eq(rig.ctl.status_line(), "Access revoked")
   assert_true(rig.port.status(rig.form).dirty)
 }
@@ -875,7 +875,89 @@ test "create success concurrent with a list failure" {
   )
   rig.list_wire.reply(@transport.FakeReply::ok({}, status=500))
   rig.tick()
-  assert_eq(rig.ctl.shell.read_notice, "Read tasks_list failed")
+  assert_eq(rig.ctl.shell.read_notice.text, "Read tasks_list failed")
   assert_true(rig.ctl.status_line().has_prefix("Created tsk_new (receipt #"))
   assert_eq(rig.ctl.selected(), "tsk_new")
+}
+
+///|
+test "a later explicit refresh shows failures after a successful save" {
+  for
+    (code, message) in [
+      (500, "Read tasks_list failed"),
+      (401, "Access revoked"),
+    ] {
+    let row = task_fixture()
+    let rig = Rig::new([row])
+    rig.ctl.on_selected(row.id)
+    rig.port.write_field(rig.form, "/title", "Saved title")
+    assert_eq(rig.port.submit_form(rig.form), 0)
+    rig.tick()
+    let saved = { ..row, title: "Saved title", revision: row.revision + 1, }
+    rig.bridge_wire.reply(@transport.FakeReply::ok(task_json(saved)))
+    rig.tick()
+    assert_true(rig.ctl.status_line().has_prefix("Saved (receipt #"))
+    rig.ctl.on_shell_action("refresh_tasks")
+    assert_eq(rig.ctl.status_line(), "Refreshing GET /tasks...")
+    rig.list_wire.reply(@transport.FakeReply::ok({}, status=code))
+    rig.tick()
+    assert_eq(rig.ctl.status_line(), message)
+  }
+}
+
+///|
+test "a list failure is newer than filter feedback" {
+  let rig = Rig::new([task_fixture()])
+  rig.ctl.on_shell_action("refresh_tasks")
+  rig.tick()
+  rig.ctl.on_shell_action("filter_blocked")
+  assert_eq(rig.ctl.status_line(), "Showing Blocked tasks")
+  rig.list_wire.reply(@transport.FakeReply::ok({}, status=500))
+  rig.tick()
+  assert_eq(rig.ctl.status_line(), "Read tasks_list failed")
+}
+
+///|
+test "retrying a refused edit replaces the refusal with the new receipt" {
+  let row = task_fixture()
+  let rig = Rig::new([row])
+  rig.ctl.on_selected(row.id)
+  rig.port.write_field(rig.form, "/title", "Rejected title")
+  assert_eq(rig.port.submit_form(rig.form), 0)
+  rig.tick()
+  rig.bridge_wire.reply(
+    @transport.FakeReply::field_errors(
+      [{ pointer: "/title", code: "invalid_field", message: "Invalid title", }],
+      code="invalid_field",
+    ),
+  )
+  rig.tick()
+  assert_eq(rig.ctl.status_line(), "Server rejected the write at /title")
+  rig.port.write_field(rig.form, "/title", "Corrected title")
+  assert_eq(rig.ctl.status_line(), "Server rejected the write at /title")
+  assert_eq(rig.port.submit_form(rig.form), 0)
+  assert_true(rig.ctl.status_line().contains("in flight"))
+  rig.tick()
+  let saved = { ..row, title: "Corrected title", revision: row.revision + 1, }
+  rig.bridge_wire.reply(@transport.FakeReply::ok(task_json(saved)))
+  rig.list_wire.reply(@transport.FakeReply::ok({ "items": [task_json(saved)] }))
+  rig.tick()
+  assert_true(rig.ctl.status_line().has_prefix("Saved (receipt #"))
+  assert_false(rig.port.status(rig.form).dirty)
+}
+
+///|
+test "a refusal stops taking priority when the edit form changes target" {
+  let row = task_fixture()
+  let other = { ..row, id: "tsk_other", }
+  let rig = Rig::new([row, other])
+  rig.ctl.on_selected(row.id)
+  rig.port.write_field(rig.form, "/title", "Rejected title")
+  assert_eq(rig.port.submit_form(rig.form), 0)
+  rig.tick()
+  rig.bridge_wire.reply(@transport.FakeReply::ok({}, status=403))
+  rig.tick()
+  assert_eq(rig.ctl.status_line(), "Access revoked")
+  rig.ctl.on_selected(other.id)
+  assert_true(rig.ctl.status_line().has_prefix("Selected tsk_other"))
 }
