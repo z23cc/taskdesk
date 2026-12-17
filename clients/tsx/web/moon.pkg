@@ -1,5 +1,5 @@
 import {
-  "z23cc/nativebit/element",
+  "z23cc/nativebit/host",
   "z23cc/nativebit/engine",
   "z23cc/nativebit/runtime_abi",
   "z23cc/nativebit/platform/web_signal",

@@ -92,16 +92,15 @@ fn extract_revision(json : Json) -> String? {
 }
 
 ///|
-/// Registers all five operations on `bridge`: the three writes with their
-/// revision pointer and conflict code, and the two reads their reconciliation
-/// hints name. Returns `0`, or the first refusal.
-pub fn register_taskdesk_ops(bridge : @runtime_bridge.RuntimeBridge) -> Int32 {
+pub fn taskdesk_operations() -> Array[
+  (@headless.OpContract, @transport.OpRoute?),
+] {
   let list = @td_spec.tasks_list_spec()
   let get = @td_spec.tasks_get_spec()
   let create = @td_spec.tasks_create_spec()
   let update = @td_spec.tasks_update_spec()
   let delete = @td_spec.tasks_delete_spec()
-  let ops : Array[(@headless.OpContract, @transport.OpRoute?)] = [
+  [
     (
       @headless.OpContract::of_spec(list, contract_rev=CONTRACT_REV),
       @transport.OpRoute::of_spec(list),
@@ -137,6 +136,18 @@ pub fn register_taskdesk_ops(bridge : @runtime_bridge.RuntimeBridge) -> Int32 {
       @transport.OpRoute::of_spec(delete),
     ),
   ]
+}
+
+///|
+pub fn register_taskdesk_ops(bridge : @runtime_bridge.RuntimeBridge) -> Int32 {
+  register_taskdesk_routes(bridge, taskdesk_operations())
+}
+
+///|
+pub fn register_taskdesk_routes(
+  bridge : @runtime_bridge.RuntimeBridge,
+  ops : Array[(@headless.OpContract, @transport.OpRoute?)],
+) -> Int32 {
   for entry in ops {
     let (contract, route) = entry
     guard route is Some(route) else {

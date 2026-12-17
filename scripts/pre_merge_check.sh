@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Pre-merge check for TaskDesk.
 #
-#   bash scripts/pre_merge_check.sh [--module <spec|server|tsx|desktop>]... [--test "<command>"]...
+#   bash scripts/pre_merge_check.sh [--module <spec|server|tsx>]... [--test "<command>"]...
 #
 #   1. `moon fmt` on the packages of the selected modules; fails if any file under them changed or differs from the index.
 #   2. `moon info` on the same packages; prints any change (a notice, not a failure).
@@ -9,8 +9,7 @@
 #   4. Each --test command under `bash -eo pipefail -c`.
 #
 # Without --module, spec and server are checked, plus tsx on macOS when ../nativebit exists; step 1
-# also formats tsx and desktop whenever their moon.work members exist, and prints a NOTICE for
-# each one it skips. Sibling checkouts a
+# also formats tsx whenever its moon.work members exist. Sibling checkouts a
 # workspace points at are compared before and after, so a sibling is never written. Runs under
 # /bin/bash 3.2.
 
@@ -32,7 +31,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --module)
       case "$2" in
-        spec|server|tsx|desktop) MODULES+=("$2"); shift 2 ;;
+        spec|server|tsx) MODULES+=("$2"); shift 2 ;;
         *) echo "pre_merge_check: unknown module: $2" >&2; exit 2 ;;
       esac ;;
     --test) TESTS+=("$2"); shift 2 ;;
@@ -44,7 +43,7 @@ done
 # Each module is its own moon project directory.
 project_of() {
   case "$1" in
-    spec|server|desktop) echo "$1" ;;
+    spec|server) echo "$1" ;;
     tsx) echo clients/tsx ;;
   esac
 }
@@ -65,7 +64,7 @@ if [[ ${#MODULES[@]} -eq 0 ]]; then
     MODULES+=(tsx)
   fi
   FMT_MODULES=(spec server)
-  for module in tsx desktop; do
+  for module in tsx; do
     if missing="$(workspace_ready "$(project_of "$module")")"; then
       FMT_MODULES+=("$module")
     else
@@ -112,9 +111,6 @@ compile() {
         done
         (cd "$ROOT/clients/tsx" && moon check --deny-warn --target native ./macos)
         (cd "$ROOT/clients/tsx" && moon check --deny-warn --target wasm-gc ./web)
-        ;;
-      desktop)
-        (cd "$ROOT/desktop" && moon check --deny-warn --target native .)
         ;;
     esac
   done

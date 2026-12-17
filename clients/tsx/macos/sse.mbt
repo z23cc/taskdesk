@@ -92,6 +92,7 @@ fn SseLink::tick(
   self : SseLink,
   ctl : @shared.SliceController,
   now_ms : UInt64,
+  trace~ : Bool = false,
 ) -> Unit {
   // Frames already delivered are read before any reconnect could drop them.
   let frames = self.client.poll()
@@ -106,7 +107,15 @@ fn SseLink::tick(
   }
   for frame in frames {
     match frame.event {
-      Some("changed") => ctl.on_change_event(frame.id.unwrap_or(""))
+      Some("changed") => {
+        let id = frame.id.unwrap_or("")
+        ctl.on_change_event(id)
+        if trace &&
+          @transport.parse_body(frame.data) is Parsed(Object(fields)) &&
+          fields.get("actor") is Some(String(actor)) {
+          smoke_marker("SSE_CHANGED seq=\{id} by \{actor}")
+        }
+      }
       // A gap the stream cannot replay: the whole list is read again.
       Some("resync") => {
         self.resume_id = None

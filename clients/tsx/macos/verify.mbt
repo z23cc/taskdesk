@@ -179,7 +179,7 @@ fn Rig::send(self : Rig, events : Array[@engine.HostEvent]) -> Unit {
 }
 
 ///|
-fn Rig::ax(self : Rig, action : @element.AxAction) -> Unit {
+fn Rig::ax(self : Rig, action : @host.AxAction) -> Unit {
   self.mac.process({ items: [AxAction(1U, action)], max_barrier_serial: 0UL, })
   |> ignore
 }
@@ -377,8 +377,12 @@ fn Rig::admin_call(
 
 ///|
 /// What script, the AX tree and the scene can see of `secret`: nothing.
-fn Rig::assert_secret_hidden(self : Rig, secret : String) -> Json raise {
-  let form = self.edit_form()
+fn Rig::assert_secret_hidden(
+  self : Rig,
+  secret : String,
+  form? : Int32,
+) -> Json raise {
+  let form = form.unwrap_or_else(() => self.edit_form())
   let state = self.app.ctl.state_json()
   let snapshot = match self.app.ctl.forms().persistable_snapshot(form) {
     Some(json) => json.stringify()
@@ -412,7 +416,7 @@ fn Rig::assert_secret_hidden(self : Rig, secret : String) -> Json raise {
       fail("the audit note leaked into the \{entry.0}")
     }
   }
-  if !self.status().secret_has_value {
+  if !@runtime_abi.FormPort::status(self.app.ctl.forms(), form).secret_has_value {
     fail("the audit note never reached the bridge")
   }
   {
@@ -751,16 +755,16 @@ fn Rig::scenario_ime(self : Rig) -> String raise {
 }
 
 ///|
-fn Rig::focus_packet(self : Rig) -> @element.DecodedNbax raise {
+fn Rig::focus_packet(self : Rig) -> @host.DecodedNbax raise {
   guard self.win.ax_bytes is Some(bytes) &&
-    @element.decode_nbax_v5(bytes) is Ok(packet) else {
+    @host.decode_nbax_v5(bytes) is Ok(packet) else {
     fail("missing NBAX v5 packet")
   }
   packet
 }
 
 ///|
-fn focus_id(packet : @element.DecodedNbax) -> UInt64 {
+fn focus_id(packet : @host.DecodedNbax) -> UInt64 {
   if packet.focused_idx < 0 {
     0UL
   } else {
@@ -1090,11 +1094,11 @@ fn Rig::scenario_review(self : Rig) -> Unit raise {
     self.status().field_errors.iter().any(e => e.0 == "/needs_review")
   })
   // The accepted frame's NBAX v5 packet marks the check box, and only it.
-  let mut decoded : @element.DecodedNbax? = None
+  let mut decoded : @host.DecodedNbax? = None
   self.wait("an NBAX v5 packet with the invalid check box", 5_000UL, () => {
     match self.win.ax_bytes {
       Some(bytes) =>
-        match @element.decode_nbax_v5(bytes) {
+        match @host.decode_nbax_v5(bytes) {
           Ok(d) => {
             decoded = Some(d)
             d.nodes.iter().any(n => (n.flags & FLAG_INVALID) != 0U)
@@ -1500,7 +1504,7 @@ fn Rig::assert_list_shell_fits(self : Rig) -> Unit raise {
 }
 
 ///|
-fn run_verify(args : Args) -> Bool raise {
+fn Rig::new(args : Args, app : App) -> Rig {
   let win : RecorderWindow = {
     discards: 0,
     ax_bytes: None,
@@ -1508,9 +1512,7 @@ fn run_verify(args : Args) -> Bool raise {
     ime_text: "",
     ime_marked_len: 0,
   }
-  let app = App::new(args)
-  defer app.dispose()
-  let rig : Rig = {
+  {
     args,
     app,
     mac: @mac.SignalMacHost::new(
@@ -1525,6 +1527,13 @@ fn run_verify(args : Args) -> Bool raise {
     admin_ticket: 0,
     nonce: (@mac.host_now_ns() % 1_000_000UL).to_string(),
   }
+}
+
+///|
+fn run_verify(args : Args) -> Bool raise {
+  let app = App::new(args)
+  defer app.dispose()
+  let rig = Rig::new(args, app)
   defer rig.admin.dispose()
   rig.wait("the live list", 20_000UL, () => {
     let n = app.ctl.feed().rows().length()

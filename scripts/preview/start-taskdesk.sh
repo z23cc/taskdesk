@@ -66,7 +66,8 @@ if [[ -z "$base_url" ]] ||
 fi
 
 printf 'TaskDesk on %s (database %s)\n' "$base_url" "$db"
-app_args=(--url "$base_url" --db "$db" --server-bin "$server_bin")
+app_args=(--url "$base_url" --db "$db" --server-bin "$server_bin"
+  --bundle "$bundle_dir/TaskDesk.app/Contents/Resources/app.bundle.js")
 if [[ "$smoke" == 1 ]]; then
   curl --fail --silent --show-error --noproxy 127.0.0.1 --max-time 5 \
     --header 'Authorization: Bearer human-alice' "$base_url/tasks" >/dev/null

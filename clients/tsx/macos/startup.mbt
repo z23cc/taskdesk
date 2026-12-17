@@ -96,7 +96,7 @@ fn run_windowed_probe(args : Args, t0 : UInt64) -> Bool raise {
   let ctx = @mac.AppContext::new()
   defer ctx.destroy()
   let t_ctx = ms_since(t0)
-  @element.check_nbax_v5(ctx.shell_caps())
+  @host.check_nbax_v5(ctx.shell_caps())
   let win = @mac.NativeWindow::new(
     ctx,
     @utf8.encode("TaskDesk TSX · \{args.url}"),

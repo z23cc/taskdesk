@@ -12,9 +12,9 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 SERVER = ROOT / "_build/native/debug/build/z23cc/taskdesk_server/cmd/main/main.exe"
-DESKTOP = ROOT / "desktop/_build/native/debug/build/z23cc/taskdesk_desktop/taskdesk_desktop.exe"
+DESKTOP = ROOT / "clients/tsx/_build/release/taskdesk_tsx.exe"
 PROCESS_PATTERN = (
-    "taskdesk_server/cmd/main|drop_proxy[.]py|taskdesk_desktop[.]exe|scripts/run[.]sh"
+    "taskdesk_server/cmd/main|drop_proxy[.]py|taskdesk_tsx[.]exe|scripts/run[.]sh"
 )
 
 

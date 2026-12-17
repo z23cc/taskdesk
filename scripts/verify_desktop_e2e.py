@@ -6,7 +6,7 @@ Real processes only, every time, from an empty database:
   * `server --http` on a persistent SQLite file,
   * `drop_proxy.py` in front of it, so one write really does lose its reply,
   * an independent `server --stdio` process writing the same file,
-  * `taskdesk_desktop --smoke`, the shipping client with the window left off.
+  * `taskdesk_tsx.exe --smoke`, the shipping client with the window left off.
 
 The desktop prints one marker line per milestone; this script reads them to know
 when to drive the external agent and when to kill and restart the server, and
@@ -32,9 +32,9 @@ from proc_harness import Deadline, ProcessHarness
 
 ROOT = Path(__file__).resolve().parents[1]
 SERVER_BIN = ROOT / "_build/native/debug/build/z23cc/taskdesk_server/cmd/main/main.exe"
-DESKTOP_BIN = (
-    ROOT / "desktop/_build/native/debug/build/z23cc/taskdesk_desktop/taskdesk_desktop.exe"
-)
+TSX = ROOT / "clients/tsx"
+DESKTOP_BIN = TSX / "_build/release/taskdesk_tsx.exe"
+BUNDLE_JS = TSX / "dist/app.bundle.js"
 NATIVEBIT_HOST = ROOT.parent / "nativebit/_build/macos/libnb_host_macos.a"
 PROXY = ROOT / "scripts/drop_proxy.py"
 
@@ -60,11 +60,10 @@ def build():
         cwd=ROOT / "server",
         check=True,
     )
-    subprocess.run(
-        ["moon", "build", "--deny-warn", "--target", "native", "."],
-        cwd=ROOT / "desktop",
-        check=True,
-    )
+    quickjs = ROOT.parent / "nativebit/js_runtime/quickjs/build.sh"
+    if not (ROOT.parent / "nativebit/_build/quickjs/libnb_qjs.a").is_file():
+        subprocess.run(["bash", str(quickjs)], check=True)
+    subprocess.run(["bash", str(TSX / "build_release.sh")], check=True)
     assert SERVER_BIN.is_file(), SERVER_BIN
     assert DESKTOP_BIN.is_file(), DESKTOP_BIN
 
@@ -149,7 +148,7 @@ class Proxy:
 
 
 class Desktop:
-    """`taskdesk_desktop --smoke`, read one marker line at a time."""
+    """`taskdesk_tsx.exe --smoke`, read one marker line at a time."""
 
     PREFIX = "[taskdesk] "
 
@@ -158,6 +157,8 @@ class Desktop:
         argv = [
             str(DESKTOP_BIN),
             "--smoke",
+            "--bundle",
+            str(BUNDLE_JS),
             "--url",
             base_url,
             "--db",

@@ -12,6 +12,8 @@ type Args
 
 type Dispatch
 
+type MacBridgeTransport
+
 type ObservedBundle
 
 type RecorderWindow
@@ -19,6 +21,8 @@ type RecorderWindow
 type Rig
 
 type SseLink
+
+type ValidationMessages
 
 // Type aliases
 

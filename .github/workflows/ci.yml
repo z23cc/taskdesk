@@ -35,8 +35,7 @@ jobs:
         with:
           path: taskdesk
 
-      # webbit 0.6.0 is not on Mooncakes yet; `moon.work` and `desktop/moon.work`
-      # resolve it as the sibling checkout `../webbit`.
+      # The server and TSX workspaces resolve Webbit from the sibling checkout.
       - name: Checkout sibling webbit (v0.6.0)
         uses: actions/checkout@v4
         with:
@@ -124,19 +123,6 @@ jobs:
         working-directory: taskdesk
         run: node --test clients/tsx/test_serve_web.mjs
 
-      - name: Check, test and build the macOS desktop
-        if: runner.os == 'macOS'
-        working-directory: taskdesk/desktop
-        run: |
-          moon check --deny-warn --target native .
-          moon test --target native .
-          moon build --target native .
-
-      - name: Verify desktop end to end
-        if: runner.os == 'macOS'
-        working-directory: taskdesk
-        run: python3 scripts/verify_desktop_e2e.py
-
       - name: Build QuickJS-NG for the TSX host
         if: runner.os == 'macOS'
         run: bash nativebit/js_runtime/quickjs/build.sh
@@ -153,6 +139,11 @@ jobs:
           moon check --deny-warn --target native ./macos
           moon check --deny-warn --target wasm-gc ./web
           bash build_release.sh
+
+      - name: Verify the packaged TSX client scenarios
+        if: runner.os == 'macOS'
+        working-directory: taskdesk
+        run: python3 scripts/verify_desktop_e2e.py
 
       - name: Install Playwright WebKit for the TSX verifier
         if: runner.os == 'macOS'

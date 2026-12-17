@@ -6,6 +6,7 @@ import {
   "moonbitlang/core/json",
   "z23cc/nativebit/runtime_abi",
   "z23cc/nativebit/signal",
+  "z23cc/op_binding/headless",
   "z23cc/op_binding/runtime_bridge",
   "z23cc/op_binding/transport",
 }
@@ -37,7 +38,11 @@ pub fn register_styles(@runtime_abi.RuntimeHost, dark? : Bool, filter? : String)
 
 pub fn register_taskdesk_ops(@runtime_bridge.RuntimeBridge) -> Int32
 
+pub fn register_taskdesk_routes(@runtime_bridge.RuntimeBridge, Array[(@headless.OpContract, @transport.OpRoute?)]) -> Int32
+
 pub fn rows_json(Array[TaskRow]) -> String
+
+pub fn taskdesk_operations() -> Array[(@headless.OpContract, @transport.OpRoute?)]
 
 pub fn write_only_fields() -> Array[String]
 
@@ -78,6 +83,7 @@ pub fn SliceController::selected(Self) -> String
 pub fn SliceController::state_json(Self) -> String
 pub fn SliceController::stress(Self) -> Bool
 pub fn SliceController::tick(Self, &@transport.HttpTransport, &@transport.HttpTransport, UInt64) -> Bool
+pub fn SliceController::visible_form(Self) -> Int32
 pub fn SliceController::writes_in_flight(Self) -> Bool
 
 pub struct TaskForms {
@@ -85,6 +91,7 @@ pub struct TaskForms {
 }
 pub fn TaskForms::bridge(Self) -> @runtime_bridge.RuntimeBridge
 pub fn TaskForms::clear(Self, Int32, keep_draft~ : Bool) -> Bool
+pub fn TaskForms::conflict_snapshot_pointers(Self, Int32) -> Array[String]?
 pub fn TaskForms::in_flight(Self, Int32) -> Bool
 pub fn TaskForms::new(@runtime_bridge.RuntimeBridge, clock~ : () -> UInt64) -> Self
 pub fn TaskForms::open_slots(Self, String) -> Array[Int32]

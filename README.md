@@ -5,7 +5,7 @@ let an agent read or update the same SQLite database through MCP. REST and a
 Server-Sent Events (SSE) change feed are available to other local clients.
 
 **macOS Tier 1 Preview** includes the native desktop and local server. A
-[TSX slice](#the-tsx-slice) runs one `TaskDeskSlice.tsx` on macOS and in the
+[TSX client](#the-tsx-client) runs one `TaskDeskSlice.tsx` on macOS and in the
 browser against the same server. It is built from source and is not part of the
 preview package. **Windows is Tier 2**, planned for later.
 
@@ -31,12 +31,13 @@ when you press Ctrl-C.
 
 On an Apple silicon Mac with the Xcode command-line tools, MoonBit
 `1.0.0-rc2+ca74ebe6d` and Python 3 installed, run these commands from the parent
-folder that will hold the three repositories.
+folder that will hold the sibling repositories. Install Bun 1.4.5 or later to build the client.
 
 ```sh
 git clone https://github.com/z23cc/taskdesk.git
 git clone --branch main https://github.com/z23cc/nativebit.git
 git clone --branch main https://github.com/z23cc/op_binding.git
+git clone --branch v0.6.0 https://github.com/z23cc/webbit.git
 cd taskdesk
 moon update
 bash scripts/run.sh
@@ -127,14 +128,7 @@ taskdesk/
 │   ├── hub/           # in-process commit notifier (0 ms SSE wakeup)
 │   ├── app/           # App, policies, Router, /events SSE, /ping
 │   └── cmd/main/      # CLI: --http | --stdio
-├── desktop/           # z23cc/taskdesk_desktop — macOS window (op_binding + NativeBit)
-│   ├── moon.work      # its own workspace: . + ../spec + ../../op_binding + ../../nativebit
-│   ├── contract.mbt   # the five shared OpSpecs frozen into contracts and routes
-│   ├── sse.mbt        # SseClient link: backoff, resync, auth revocation
-│   ├── app.mbt        # state, update, and the one event-loop tick
-│   ├── view.mbt       # top bar, list, full-widget form, recovery panels
-│   └── smoke.mbt      # --smoke: the same code driven without a window
-├── clients/tsx/       # TSX slice: one TaskDeskSlice.tsx on macOS (QuickJS-NG) and Web (Wasm GC)
+├── clients/tsx/       # TSX client: one TaskDeskSlice.tsx on macOS (QuickJS-NG) and Web (Wasm GC)
 │   ├── src/           # TaskDeskSlice.tsx and its generated contract types
 │   ├── shared/        # op_binding RuntimeBridge behind NativeBit's FormPort, list feed
 │   ├── macos/         # taskdesk_tsx.exe host
@@ -142,13 +136,8 @@ taskdesk/
 └── scripts/           # source launcher, end-to-end checks and preview packaging
 ```
 
-`desktop/` is a separate module with its own workspace so the root workspace stays
-`spec` + `server`. Build it from `desktop/`, always scoped to the current package, so a
-sibling checkout is never written to:
-
-```sh
-cd desktop && moon check --deny-warn --target native . && moon build --target native .
-```
+The TSX client has its own workspace under `clients/tsx/`. Its build resolves
+`spec`, NativeBit, op_binding and Webbit without adding them to the server workspace.
 
 ## Run the HTTP server on its own
 
@@ -274,28 +263,20 @@ stream and the `IntentScope` all join paths by concatenation, so a trailing
 slash would ask for `//tasks` and `//events` and file receipts under a second
 spelling of one server.
 
-Both columns clip and scroll. A node scrolls here when it clips *and* its content
-is larger than its box, so the panes are given an explicit height from the live
-window size — a percentage height does not clamp a flex item to its parent, and
-the columns simply grew past the bottom of the window instead.
+The macOS host polls the background change stream on a capped wait and
+requests a frame when input or a state change needs rendering.
 
-The window polls on a 16 ms capped wait while the change stream is live or waiting to
-reconnect. SSE bytes arrive on a background thread and cannot wake the UI as OS input
-would, so the wait has to be capped; `WindowSource` still requests a frame only when
-something changed, so an idle stream costs a queue check and no rendering.
-
-## The TSX slice
+## The TSX client
 
 `clients/tsx/` compiles `src/TaskDeskSlice.tsx` once with NativeBit's `nb-tsx`
 and runs the same bundle on two hosts: `taskdesk_tsx.exe` embeds QuickJS-NG on
 macOS, and the browser runs it next to `taskdesk_tsx.wasm`. Form fields go
-through op_binding, so conflicts, lost replies and the write-only audit note
-behave as in the desktop. Building needs Bun 1.4.5 or later.
+through op_binding for conflicts, lost replies and write-only audit notes. Building needs Bun 1.4.5 or later.
 
 ```sh
 bash ../nativebit/js_runtime/quickjs/build.sh   # once: the QuickJS-NG archive
 bash clients/tsx/build_release.sh               # check the bundle, build both hosts, size budgets
-bash clients/tsx/run_macos.sh                   # macOS window with its own server
+bash scripts/run.sh                            # macOS window with its own server
 TASKDESK_TOKEN=human-alice node clients/tsx/serve_web.mjs --upstream 127.0.0.1:8787
 ```
 
@@ -316,7 +297,7 @@ node clients/tsx/verify_b3_e2e.mjs
 bash scripts/package_macos_preview.sh --verify
 ```
 
-`scripts/pre_merge_check.sh` runs `moon fmt` on the packages of the selected modules and fails if any file under them changed, `.mbt` or `moon.pkg`, or if a formatter input differs from the git index (stage the formatted files); sibling checkouts named in `moon.work` are compared before and after, so the check fails rather than writing them. It prints any `moon info` change, runs `moon check --deny-warn` on the selected modules (`--module spec|server|tsx|desktop`; default: `spec` and `server`, plus `tsx` on macOS when `../nativebit` is present — pass `--module desktop` to include `desktop/`), and runs each `--test` command with `bash -eo pipefail -c`.
+`scripts/pre_merge_check.sh` runs `moon fmt` on the packages of the selected modules and fails if any file under them changed, `.mbt` or `moon.pkg`, or if a formatter input differs from the git index (stage the formatted files); sibling checkouts named in `moon.work` are compared before and after, so the check fails rather than writing them. It prints any `moon info` change, runs `moon check --deny-warn` on the selected modules (`--module spec|server|tsx`; default: `spec` and `server`, plus `tsx` on macOS when `../nativebit` is present), and runs each `--test` command with `bash -eo pipefail -c`.
 
 Packaging writes `_build/dist/TaskDesk-macOS-Preview/` and
 `_build/dist/TaskDesk-macOS-Preview.zip`. With `--verify`, it extracts the ZIP

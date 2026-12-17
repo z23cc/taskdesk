@@ -50,7 +50,7 @@ let ax_rev : Ref[UInt32] = Ref(0U)
 ///|
 /// The accepted frame's NBAX v5 packet, as `NativeWindow::publish_ax` sends it
 /// on macOS.
-fn encode_ax(d : @signal.SceneDriver) -> @element.AxEncodedPacket? {
+fn encode_ax(d : @signal.SceneDriver) -> @host.AxEncodedPacket? {
   guard d.encode_ax_packet_v5(ax_rev.val + 1U) is Some(bytes) else {
     return None
   }

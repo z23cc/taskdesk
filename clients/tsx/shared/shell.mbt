@@ -537,3 +537,13 @@ fn SliceController::apply_write_receipt(
     label + " (receipt #" + receipt.received_at_seq.to_string() + ")",
   )
 }
+
+///|
+/// The backend form displayed in the detail pane.
+pub fn SliceController::visible_form(self : SliceController) -> Int32 {
+  if self.shell.creating {
+    self.operation_form(CREATE_OP)
+  } else {
+    self.edit_form()
+  }
+}

@@ -39,7 +39,12 @@ trap 'exit 129' HUP
 preview="$staging/$name"
 zip="$staging/$name.zip"
 mkdir -- "$preview"
-ditto "$root/_build/macos/TaskDesk.app" "$preview/TaskDesk.app"
+app="$root/_build/macos/TaskDesk.app"
+if [[ ! -s "$app/Contents/Resources/app.bundle.js" ]]; then
+  printf 'The signed TaskDesk app is missing its TSX bundle.\n' >&2
+  exit 1
+fi
+ditto "$app" "$preview/TaskDesk.app"
 install -m 755 "$root/_build/native/debug/build/z23cc/taskdesk_server/cmd/main/main.exe" \
   "$preview/taskdesk-server"
 install -m 755 "$script_dir/preview/start-taskdesk.sh" "$preview/start-taskdesk.sh"

@@ -510,3 +510,11 @@ pub impl @runtime_abi.FormPort for TaskForms with fn status(self, form) {
     reconcile_error: st.reconcile_error,
   }
 }
+
+///|
+pub fn TaskForms::conflict_snapshot_pointers(
+  self : TaskForms,
+  form : Int32,
+) -> Array[String]? {
+  self.bridge.conflict_snapshot_pointers(self.bridge_h(form))
+}

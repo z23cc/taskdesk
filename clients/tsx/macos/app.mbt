@@ -15,6 +15,8 @@ struct Args {
   db : String
   server_bin : String
   verify : Bool
+  smoke : Bool
+  harness : Bool
   probe : Bool
   probe_window : Bool
 }
@@ -27,12 +29,16 @@ fn parse_args(argv : Array[String]) -> Args {
   let mut db = ""
   let mut server_bin = ""
   let mut verify = false
+  let mut smoke = false
+  let mut harness = false
   let mut probe = false
   let mut probe_window = false
   let mut i = 1
   while i < argv.length() {
     let value = if i + 1 < argv.length() { Some(argv[i + 1]) } else { None }
     match (argv[i], value) {
+      ("--smoke", _) => smoke = true
+      ("--harness", _) => harness = true
       ("--url", Some(v)) => {
         url = v
         i += 1
@@ -75,7 +81,18 @@ fn parse_args(argv : Array[String]) -> Args {
   while url.has_suffix("/") {
     url = url.exact_view(start=0, end=url.length() - 1).to_owned()
   }
-  { url, token, bundle, db, server_bin, verify, probe, probe_window, }
+  {
+    url,
+    token,
+    bundle,
+    db,
+    server_bin,
+    verify,
+    smoke,
+    harness,
+    probe,
+    probe_window,
+  }
 }
 
 ///|
@@ -91,8 +108,11 @@ struct App {
   bundle : ObservedBundle
   ctl : @shared.SliceController
   bridge_pool : @ob_macos.ClientPool
+  bridge_wire : MacBridgeTransport
   list_pool : @ob_macos.ClientPool
   sse : SseLink
+  trace_changes : Bool
+  mut validation : ValidationMessages?
   mut attached : Bool
 }
 
@@ -121,7 +141,11 @@ fn App::new(
     ),
     credentials~,
   )
-  let rc = @shared.register_taskdesk_ops(bridge)
+  let rc = if args.smoke && args.harness {
+    register_smoke_ops(bridge)
+  } else {
+    @shared.register_taskdesk_ops(bridge)
+  }
   if rc != 0 {
     fail("registering the TaskDesk operations failed (\{rc})")
   }
@@ -152,14 +176,24 @@ fn App::new(
   if loaded != 0 {
     fail("loading \{args.bundle} failed (\{loaded})")
   }
+  let bridge_pool = @ob_macos.ClientPool::new(base_url=args.url)
   {
     host,
     qjs,
     bundle,
     ctl,
-    bridge_pool: @ob_macos.ClientPool::new(base_url=args.url),
+    bridge_pool,
+    bridge_wire: {
+      pool: bridge_pool,
+      observe_smoke: args.smoke,
+      review_messages: Map([]),
+      audit_staged: false,
+      write_key: "",
+    },
     list_pool: @ob_macos.ClientPool::new(base_url=args.url),
     sse: SseLink::new(args.url, args.token),
+    trace_changes: args.smoke && args.harness,
+    validation: None,
     attached: false,
   }
 }
@@ -169,8 +203,9 @@ fn App::new(
 /// list read. Returns `true` when the scene may have changed.
 fn App::tick(self : App) -> Bool {
   let now = now_ms()
-  self.sse.tick(self.ctl, now)
-  self.ctl.tick(self.bridge_pool, self.list_pool, now)
+  self.sse.tick(self.ctl, now, trace=self.trace_changes)
+  let changed = self.ctl.tick(self.bridge_wire, self.list_pool, now)
+  self.sync_validation_messages() || changed
 }
 
 ///|
@@ -222,7 +257,7 @@ fn App::dispose(self : App) -> Unit {
 fn run_gui(args : Args) -> Unit raise {
   let ctx = @mac.AppContext::new()
   defer ctx.destroy()
-  @element.check_nbax_v5(ctx.shell_caps())
+  @host.check_nbax_v5(ctx.shell_caps())
   let win = @mac.NativeWindow::new(
     ctx,
     @utf8.encode("TaskDesk TSX · \{args.url}"),
@@ -257,7 +292,7 @@ fn run_gui(args : Args) -> Unit raise {
   app.after_step()
   while !mac.exit_requested() {
     // Change events arrive on a background stream, not as window input, so a
-    // busy link caps the wait the way the Elm desktop's source does.
+    // live link caps the wait so the event loop can drain network updates.
     let wait = if app.busy() { mac.wait_ms().min(16) } else { mac.wait_ms() }
     let batch = ctx.poll_dispatch(wait_ms=wait)
     ctx.ack_barrier(mac.process(batch))
@@ -292,6 +327,16 @@ fn main {
       }
     }
     @mac.host_flush_stdout()
+    @env.exit(if ok { 0 } else { 1 })
+    return
+  }
+  if args.smoke {
+    let ok = run_smoke(args) catch {
+      error => {
+        smoke_marker("SMOKE FAILED \{error}")
+        false
+      }
+    }
     @env.exit(if ok { 0 } else { 1 })
     return
   }

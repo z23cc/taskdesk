@@ -16,6 +16,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 TASKDESK_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 NATIVEBIT_ROOT="$(cd "${TASKDESK_ROOT}/../nativebit" && pwd)"
+TSX="${TASKDESK_ROOT}/clients/tsx"
+TOKEN="${TASKDESK_TOKEN:-human-alice}"
 
 DB_PATH="${TASKDESK_ROOT}/_build/taskdesk.db"
 EXTERNAL_URL=""
@@ -49,22 +51,24 @@ posix_quote() {
   printf "'%s'" "${s}"
 }
 
-# 1. NativeBit's macOS host library, which `desktop/moon.pkg` links by path.
+# 1. Static libraries linked by the TSX host.
 if [[ ! -f "${NATIVEBIT_ROOT}/_build/macos/libnb_host_macos.a" ]]; then
   echo "== Building the NativeBit macOS host library =="
   bash "${NATIVEBIT_ROOT}/scripts/build_macos_host.sh"
 fi
 
-# 2. The server and the desktop client. Each is its own module, so each is built
-#    from its own root; `desktop/` carries the workspace that joins it to
-#    `../spec`, `../../op_binding` and `../../nativebit`.
+if [[ ! -f "${NATIVEBIT_ROOT}/_build/quickjs/libnb_qjs.a" ]]; then
+  echo "== Building QuickJS-NG =="
+  bash "${NATIVEBIT_ROOT}/js_runtime/quickjs/build.sh"
+fi
+
+# 2. The native server and the budget-checked TSX host.
 echo "== Building the TaskDesk server =="
 (cd "${TASKDESK_ROOT}/server" && moon build --deny-warn --target native ./cmd/main)
 SERVER_BIN="${TASKDESK_ROOT}/_build/native/debug/build/z23cc/taskdesk_server/cmd/main/main.exe"
-
-echo "== Building the TaskDesk desktop client =="
-(cd "${TASKDESK_ROOT}/desktop" && moon build --deny-warn --target native .)
-APP_BIN="${TASKDESK_ROOT}/desktop/_build/native/debug/build/z23cc/taskdesk_desktop/taskdesk_desktop.exe"
+echo "== Building the TaskDesk TSX client =="
+bash "${TSX}/build_release.sh"
+APP_BIN="${TSX}/_build/release/taskdesk_tsx.exe"
 
 # 3. An interactive launch runs from a real .app bundle: an unbundled binary
 #    gets no Dock entry, no menu bar and no accessibility identity, so NBAX and
@@ -72,9 +76,9 @@ APP_BIN="${TASKDESK_ROOT}/desktop/_build/native/debug/build/z23cc/taskdesk_deskt
 wrap_app_bundle() {
   local bundle="${TASKDESK_ROOT}/_build/macos/TaskDesk.app"
   rm -rf "${bundle}"
-  mkdir -p "${bundle}/Contents/MacOS"
-  cp -f "${APP_BIN}" "${bundle}/Contents/MacOS/TaskDesk"
-  chmod +x "${bundle}/Contents/MacOS/TaskDesk"
+  mkdir -p "${bundle}/Contents/MacOS" "${bundle}/Contents/Resources"
+  install -m 755 "${APP_BIN}" "${bundle}/Contents/MacOS/TaskDesk"
+  install -m 644 "${TSX}/dist/app.bundle.js" "${bundle}/Contents/Resources/app.bundle.js"
   cat > "${bundle}/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -120,11 +124,13 @@ PLIST
 }
 
 RUN_BIN="${APP_BIN}"
+BUNDLE_JS="${TSX}/dist/app.bundle.js"
 if [[ "${SMOKE_MODE}" -eq 0 ]]; then
   if ! RUN_BIN="$(wrap_app_bundle)"; then
     echo "FAIL: could not build or sign _build/macos/TaskDesk.app" >&2
     exit 1
   fi
+  BUNDLE_JS="${TASKDESK_ROOT}/_build/macos/TaskDesk.app/Contents/Resources/app.bundle.js"
 fi
 
 if [[ "${BUNDLE_ONLY}" -eq 1 ]]; then
@@ -137,7 +143,7 @@ fi
 # 4. Attach to a server somebody else is running, if asked.
 if [[ -n "${EXTERNAL_URL}" ]]; then
   exec "${RUN_BIN}" \
-    --url "${EXTERNAL_URL}" \
+    --url "${EXTERNAL_URL}" --bundle "${BUNDLE_JS}" --token "${TOKEN}" \
     --db "${DB_PATH}" \
     --server-bin "${SERVER_BIN}" \
     ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
@@ -207,7 +213,7 @@ echo "   STDIO MCP: $(posix_quote "${SERVER_BIN}") --stdio --db $(posix_quote "$
 # app exited on its own, which for a GUI app means never. With `wait` on a
 # background job the signal is delivered immediately and the handler runs.
 "${RUN_BIN}" \
-  --url "${BASE_URL}" \
+  --url "${BASE_URL}" --bundle "${BUNDLE_JS}" --token "${TOKEN}" \
   --db "${DB_PATH}" \
   --server-bin "${SERVER_BIN}" \
   ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} &
