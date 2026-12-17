@@ -1045,6 +1045,16 @@ fn Rig::scenario_conflict(self : Rig, id : String) -> Unit raise {
   }
   self.press("Save Task")
   self.wait("the second 409", 15_000UL, () => self.status().has_conflict)
+  assert_eq(self.admin_call(Post, "/__fail_task"), 200)
+  self.press("Reload Server")
+  self.press("Retry Refresh")
+  self.wait("the retry snapshot", 15_000UL, () => {
+    self.status().has_conflict &&
+    !self.status().in_flight &&
+    self.find_text("Reload Server") is Some(node) &&
+    node.presented_rect.h > 0.0
+  })
+  assert_eq(self.field("/title"), "本地修改 local edit")
   self.press("Reload Server")
   self.wait("the reload", 15_000UL, () => {
     !self.status().has_conflict &&
@@ -1361,6 +1371,38 @@ fn offline_forms() -> @shared.TaskForms {
 }
 
 ///|
+fn Rig::scenario_draft_recovery(self : Rig) -> Unit raise {
+  let base_title = self.field("/title")
+  let draft = "DT2 colliding draft"
+  self.set_value(self.field_after("Title"), draft)
+  assert_eq(self.admin_call(Post, "/__collide"), 200)
+  self.press("Save Task")
+  self.wait("key collision", 15_000UL, () => {
+    self.status().frozen_intent >= 0 &&
+    self.find_text("Key collision.") is Some(node) &&
+    node.presented_rect.h > 0.0
+  })
+  assert_false(
+    self.find_text("Replay Same Key") is Some(node) &&
+    node.presented_rect.h > 0.0,
+  )
+  self.press("Abandon")
+  assert_eq(self.field("/title"), draft)
+  self.press("Discard Draft")
+  assert_eq(self.field("/title"), base_title)
+  assert_false(self.status().dirty)
+  self.press("Receipts")
+  self.wait("receipt drawer", 5_000UL, () => {
+    self
+    .nodes()
+    .iter()
+    .any(node => node.text.has_prefix("#") && node.text.contains("tasks_update"))
+  })
+  self.press("Receipts")
+  say("B3_DT2", { "collision_discard_receipts": Json::boolean(true) })
+}
+
+///|
 fn Rig::scenario_list_shell(self : Rig) -> Unit raise {
   let ctl = self.app.ctl
   let title = "DT1 Created " + self.nonce
@@ -1507,6 +1549,7 @@ fn run_verify(args : Args) -> Bool raise {
   rig.scenario_focus_keymap()
   rig.scenario_review()
   rig.scenario_replay()
+  rig.scenario_draft_recovery()
   rig.scenario_list_shell()
   rig.scenario_sandbox()
   say("B3_PASS", {

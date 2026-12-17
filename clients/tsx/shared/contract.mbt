@@ -35,14 +35,18 @@ fn filter_tasks(
   status : String,
 ) -> Array[TaskRow] {
   let needle = query.trim().to_lower()
-  rows.filter(row => {
-    (status == "all" || row.status == status) &&
-    (
-      needle == "" ||
-      row.title.to_lower().contains(needle) ||
-      row.id.to_lower().contains(needle)
-    )
-  })
+  let filtered = []
+  for row in rows {
+    if (status == "all" || row.status == status) &&
+      (
+        needle == "" ||
+        row.title.to_lower().contains(needle) ||
+        row.id.to_lower().contains(needle)
+      ) {
+      filtered.push(row)
+    }
+  }
+  filtered
 }
 
 ///|
@@ -92,55 +96,45 @@ fn extract_revision(json : Json) -> String? {
 /// revision pointer and conflict code, and the two reads their reconciliation
 /// hints name. Returns `0`, or the first refusal.
 pub fn register_taskdesk_ops(bridge : @runtime_bridge.RuntimeBridge) -> Int32 {
+  let list = @td_spec.tasks_list_spec()
+  let get = @td_spec.tasks_get_spec()
+  let create = @td_spec.tasks_create_spec()
+  let update = @td_spec.tasks_update_spec()
+  let delete = @td_spec.tasks_delete_spec()
   let ops : Array[(@headless.OpContract, @transport.OpRoute?)] = [
     (
-      @headless.OpContract::of_spec(
-        @td_spec.tasks_list_spec(),
-        contract_rev=CONTRACT_REV,
-      ),
-      @transport.OpRoute::of_spec(@td_spec.tasks_list_spec()),
+      @headless.OpContract::of_spec(list, contract_rev=CONTRACT_REV),
+      @transport.OpRoute::of_spec(list),
+    ),
+    (
+      @headless.OpContract::of_spec(get, contract_rev=CONTRACT_REV),
+      @transport.OpRoute::of_spec(get, revision_of=extract_revision),
     ),
     (
       @headless.OpContract::of_spec(
-        @td_spec.tasks_get_spec(),
-        contract_rev=CONTRACT_REV,
-      ),
-      @transport.OpRoute::of_spec(
-        @td_spec.tasks_get_spec(),
-        revision_of=extract_revision,
-      ),
-    ),
-    (
-      @headless.OpContract::of_spec(
-        @td_spec.tasks_create_spec(),
+        create,
         contract_rev=CONTRACT_REV,
         conflict_codes=conflict_codes(),
       ),
-      @transport.OpRoute::of_spec(
-        @td_spec.tasks_create_spec(),
-        revision_of=extract_revision,
-      ),
+      @transport.OpRoute::of_spec(create, revision_of=extract_revision),
     ),
     (
       @headless.OpContract::of_spec(
-        @td_spec.tasks_update_spec(),
+        update,
         contract_rev=CONTRACT_REV,
         revision_pointer="/expected_revision",
         conflict_codes=conflict_codes(),
       ),
-      @transport.OpRoute::of_spec(
-        @td_spec.tasks_update_spec(),
-        revision_of=extract_revision,
-      ),
+      @transport.OpRoute::of_spec(update, revision_of=extract_revision),
     ),
     (
       @headless.OpContract::of_spec(
-        @td_spec.tasks_delete_spec(),
+        delete,
         contract_rev=CONTRACT_REV,
         revision_pointer="/expected_revision",
         conflict_codes=conflict_codes(),
       ),
-      @transport.OpRoute::of_spec(@td_spec.tasks_delete_spec()),
+      @transport.OpRoute::of_spec(delete),
     ),
   ]
   for entry in ops {
@@ -217,28 +211,27 @@ pub fn parse_task_list(json : Json) -> Array[TaskRow] {
 /// The `nb_rt_vlist_set_rows_json` payload: each row keyed by its task id,
 /// carrying only the readable fields the row template binds.
 pub fn rows_json(rows : Array[TaskRow]) -> String {
-  Json::array(
-    rows.map(row => {
-      Json::object({
-        "id": Json::string(row.id),
-        "title": Json::string(row.title),
-        "status": Json::string(row.status),
-        "priority": Json::number(row.priority.to_double()),
-        "needs_review": Json::boolean(row.needs_review),
-      })
-    }),
-  ).stringify()
+  let out = []
+  for row in rows {
+    out.push(readable_row(row))
+  }
+  Json::array(out).stringify()
 }
 
 ///|
 /// The `tasks_update` seed of a task: its readable fields and `/id`. The
 /// revision travels separately as the form's base revision.
 pub fn edit_seed(row : TaskRow) -> String {
+  readable_row(row).stringify()
+}
+
+///|
+fn readable_row(row : TaskRow) -> Json {
   Json::object({
     "id": Json::string(row.id),
     "title": Json::string(row.title),
     "status": Json::string(row.status),
     "priority": Json::number(row.priority.to_double()),
     "needs_review": Json::boolean(row.needs_review),
-  }).stringify()
+  })
 }

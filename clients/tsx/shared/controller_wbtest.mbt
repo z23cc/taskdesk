@@ -969,3 +969,114 @@ test "a refusal stops taking priority when the edit form changes target" {
   rig.ctl.on_selected(other.id)
   assert_true(rig.ctl.status_line().has_prefix("Selected tsk_other"))
 }
+
+///|
+test "a remotely removed task keeps its draft until it is discarded" {
+  let row = task_fixture()
+  let other = second_fixture()
+  let rig = Rig::new([row, other])
+  rig.ctl.on_selected(row.id)
+  rig.port.write_field(rig.form, "/title", "Local unsaved title")
+  rig.ctl.on_shell_action("refresh_tasks")
+  rig.list_lands([other])
+  assert_true(rig.ctl.forms.slots.get(rig.form).unwrap().orphaned)
+  rig.ctl.on_selected(other.id)
+  assert_eq(rig.ctl.selected(), row.id)
+  assert_eq(rig.port.read_field(rig.form, "/title"), "Local unsaved title")
+  assert_eq(rig.port.submit_form(rig.form), @runtime_abi.OK)
+  rig.tick()
+  assert_true(rig.bridge_wire.requests.is_empty())
+  rig.ctl.on_shell_action("discard_draft")
+  assert_eq(rig.ctl.selected(), other.id)
+  assert_eq(rig.port.read_field(rig.form, "/title"), other.title)
+  assert_false(rig.port.status(rig.form).dirty)
+  assert_false(rig.ctl.forms.slots.get(rig.form).unwrap().orphaned)
+}
+
+///|
+test "discard reloads the latest same-task baseline and clears a secret" {
+  let row = task_fixture()
+  let rig = Rig::new([row])
+  rig.ctl.on_selected(row.id)
+  rig.port.write_field(rig.form, "/title", "Local unsaved title")
+  set_audit_note(rig.port, rig.form, rig.ctl.host.driver(), "SYNTHETIC-AUDIT")
+  let current = {
+    ..row,
+    title: "New server title",
+    revision: row.revision + 1,
+  }
+  rig.ctl.on_shell_action("refresh_tasks")
+  rig.list_lands([current])
+  rig.ctl.on_shell_action("discard_draft")
+  assert_eq(rig.port.read_field(rig.form, "/title"), current.title)
+  assert_eq(
+    rig.port.read_field(rig.form, "/expected_revision"),
+    current.revision.to_string(),
+  )
+  assert_false(rig.port.status(rig.form).secret_has_value)
+  assert_false(rig.port.status(rig.form).dirty)
+}
+
+///|
+test "a key collision does not replay and can still be abandoned" {
+  let row = task_fixture()
+  let rig = Rig::new([row])
+  rig.ctl.on_selected(row.id)
+  rig.port.write_field(rig.form, "/title", "Colliding edit")
+  assert_eq(rig.port.submit_form(rig.form), @runtime_abi.OK)
+  rig.tick()
+  rig.bridge_wire.reply(@transport.FakeReply::digest_mismatch())
+  rig.tick()
+  assert_eq(rig.ctl.frozen_write(), Some((rig.form, KeyCollision)))
+  rig.ctl.on_shell_action("replay_frozen")
+  rig.tick()
+  assert_eq(rig.bridge_wire.requests.length(), 1)
+  rig.ctl.on_shell_action("discard_draft")
+  assert_eq(rig.port.read_field(rig.form, "/title"), "Colliding edit")
+  rig.ctl.on_shell_action("abandon_frozen")
+  rig.tick()
+  assert_true(rig.ctl.frozen_write() is None)
+  assert_eq(rig.port.read_field(rig.form, "/title"), "Colliding edit")
+}
+
+///|
+test "a failed conflict read can be retried without discarding the local draft" {
+  for cancel in [false, true] {
+    let row = task_fixture()
+    let rig = Rig::new([row])
+    rig.ctl.on_selected(row.id)
+    rig.port.write_field(rig.form, "/title", "Local edit")
+    assert_eq(rig.port.submit_form(rig.form), @runtime_abi.OK)
+    rig.tick()
+    rig.bridge_wire.reply(
+      @transport.FakeReply::revision_conflict(
+        revision="2",
+        code="task.revision_conflict",
+        pointer="/expected_revision",
+      ),
+    )
+    rig.tick()
+    assert_true(rig.port.status(rig.form).has_conflict)
+    assert_eq(rig.port.resolve_conflict(rig.form, 1), @runtime_abi.OK)
+    rig.tick()
+    rig.bridge_wire.reply(@transport.FakeReply::ok({}, status=500))
+    rig.tick()
+    assert_true(rig.ctl.draft_metadata(rig.form).unwrap().conflict_read_failed)
+    if !cancel {
+      rig.ctl.on_shell_action("retry_conflict")
+      rig.tick()
+      let current = { ..row, title: "Current server title", revision: 2, }
+      rig.bridge_wire.reply(@transport.FakeReply::ok(task_json(current)))
+      rig.tick()
+      assert_true(rig.ctl.draft_metadata(rig.form).unwrap().conflict_ready)
+      assert_true(rig.port.status(rig.form).has_conflict)
+      assert_eq(rig.port.read_field(rig.form, "/title"), "Local edit")
+      assert_eq(rig.port.resolve_conflict(rig.form, 1), @runtime_abi.OK)
+      assert_eq(rig.port.read_field(rig.form, "/title"), current.title)
+    } else {
+      rig.ctl.on_shell_action("cancel_conflict")
+      assert_eq(rig.port.read_field(rig.form, "/title"), "Local edit")
+    }
+    assert_false(rig.port.status(rig.form).has_conflict)
+  }
+}

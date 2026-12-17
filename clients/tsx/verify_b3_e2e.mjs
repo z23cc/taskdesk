@@ -482,6 +482,8 @@ function summarize(platform, seen, mcp, lost, after, env) {
   assert(seen.B3_DT1?.search_filter_theme_delete_resize_refresh && seen.B3_DT1.task,
     `${platform} DT1: ${JSON.stringify(seen.B3_DT1)}`);
   lines.push(`${platform} DT1: created and deleted ${seen.B3_DT1.task}, search and status filter, light/dark, resize, refresh`);
+  assert(seen.B3_DT2?.collision_discard_receipts, `${platform} DT2: ${JSON.stringify(seen.B3_DT2)}`);
+  lines.push(`${platform} DT2: retried conflict read, blocked collision replay, discarded draft, opened receipts`);
   return lines;
 }
 

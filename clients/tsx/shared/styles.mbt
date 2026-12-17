@@ -183,6 +183,12 @@ pub fn register_styles(
     paint: None,
     text: text_style(14.0, ink),
   }
+  let hint = { ..pane, layout: base, text: text_style(12.0, warning), }
+  let small = {
+    ..pane,
+    layout: base.with_h(Pt(32.0)),
+    text: text_style(11.0, muted),
+  }
   let entries : Array[(Int32, @runtime_abi.StyleSpec)] = [
     (0, { layout: base, paint: None, text: text_style(14.0, ink), }),
     (
@@ -245,7 +251,7 @@ pub fn register_styles(
       { layout: base, paint: None, text: text_style(16.0, ink), },
     ),
     (25, { layout: base, paint: None, text: text_style(11.0, muted), }),
-    (26, { layout: base, paint: None, text: text_style(12.0, warning), }),
+    (26, hint),
     (
       STYLE_BANNER,
       {
@@ -320,9 +326,27 @@ pub fn register_styles(
       },
     ),
   ]
-  entries.push((STYLE_DELETE_BUTTON, button))
-  entries.push((STYLE_SAVE_BUTTON, button))
-  entries.push((STYLE_CREATE_BUTTON, button))
+  for
+    id in [
+      STYLE_DELETE_BUTTON,
+      STYLE_SAVE_BUTTON,
+      STYLE_CREATE_BUTTON,
+      54,
+      56,
+      57,
+      61,
+      62,
+      63,
+    ] {
+    entries.push((id, button))
+  }
+  entries.push((52, small))
+  entries.push((58, small))
+  entries.push((53, hint))
+  entries.push((55, hint))
+  entries.push((65, hint))
+  entries.push((64, pane))
+  entries.push((66, { ..pane, layout: row, }))
   for index, status in ["all", "open", "in_progress", "blocked", "done"] {
     let style = if filter == status {
       { ..button, paint: panel(selected), }

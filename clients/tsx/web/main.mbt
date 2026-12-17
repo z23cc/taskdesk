@@ -611,55 +611,82 @@ pub fn nb_rt_vlist_set_synthetic_count(list : Int32, count : Int32) -> Int32 {
 // -- the two `connectHttpGroup` pools ---------------------------------------------
 
 ///|
-fn bridge_pool() -> @ob_web.WebPool? {
-  match pools.val {
-    Some((b, _)) => Some(b)
-    None => None
+fn http_pool(bridge : Bool) -> @ob_web.WebPool? {
+  guard pools.val is Some((b, l)) else { return None }
+  Some(if bridge { b } else { l })
+}
+
+///|
+fn request_int(bridge : Bool, index : Int32) -> Int32 {
+  guard http_pool(bridge) is Some(p) else { return 0 }
+  if index == -1 {
+    p.request_count()
+  } else {
+    p.request_ticket(index)
   }
 }
 
 ///|
-fn list_pool() -> @ob_web.WebPool? {
-  match pools.val {
-    Some((_, l)) => Some(l)
-    None => None
+fn request_text(bridge : Bool, request : Int32, field : Int32) -> String {
+  guard http_pool(bridge) is Some(p) else { return "" }
+  match field {
+    0 => p.request_method(request)
+    1 => p.request_url(request)
+    2 => p.request_headers(request)
+    _ => p.request_body(request)
   }
+}
+
+///|
+fn receive_http(
+  bridge : Bool,
+  ticket : Int32,
+  status : Int32,
+  ms : Int32,
+  body : String,
+) -> Int32 {
+  guard http_pool(bridge) is Some(p) else { return 0 }
+  p.receive(ticket, status, elapsed_ms=ms, body~).to_int()
 }
 
 ///|
 #export_name("td_b_request_count")
 pub fn td_b_request_count() -> Int32 {
-  bridge_pool().map_or(0, p => p.request_count())
+  request_int(true, -1)
 }
 
 ///|
 #export_name("td_b_request_ticket")
 pub fn td_b_request_ticket(i : Int32) -> Int32 {
-  bridge_pool().map_or(0, p => p.request_ticket(i))
+  if i < 0 {
+    0
+  } else {
+    request_int(true, i)
+  }
 }
 
 ///|
 #export_name("td_b_request_method")
 pub fn td_b_request_method(i : Int32) -> String {
-  bridge_pool().map_or("", p => p.request_method(i))
+  request_text(true, i, 0)
 }
 
 ///|
 #export_name("td_b_request_url")
 pub fn td_b_request_url(i : Int32) -> String {
-  bridge_pool().map_or("", p => p.request_url(i))
+  request_text(true, i, 1)
 }
 
 ///|
 #export_name("td_b_request_headers")
 pub fn td_b_request_headers(i : Int32) -> String {
-  bridge_pool().map_or("", p => p.request_headers(i))
+  request_text(true, i, 2)
 }
 
 ///|
 #export_name("td_b_request_body")
 pub fn td_b_request_body(i : Int32) -> String {
-  bridge_pool().map_or("", p => p.request_body(i))
+  request_text(true, i, 3)
 }
 
 ///|
@@ -670,45 +697,47 @@ pub fn td_b_receive(
   ms : Int32,
   body : String,
 ) -> Int32 {
-  bridge_pool()
-  .map_or(false, p => p.receive(ticket, status, elapsed_ms=ms, body~))
-  .to_int()
+  receive_http(true, ticket, status, ms, body)
 }
 
 ///|
 #export_name("td_l_request_count")
 pub fn td_l_request_count() -> Int32 {
-  list_pool().map_or(0, p => p.request_count())
+  request_int(false, -1)
 }
 
 ///|
 #export_name("td_l_request_ticket")
 pub fn td_l_request_ticket(i : Int32) -> Int32 {
-  list_pool().map_or(0, p => p.request_ticket(i))
+  if i < 0 {
+    0
+  } else {
+    request_int(false, i)
+  }
 }
 
 ///|
 #export_name("td_l_request_method")
 pub fn td_l_request_method(i : Int32) -> String {
-  list_pool().map_or("", p => p.request_method(i))
+  request_text(false, i, 0)
 }
 
 ///|
 #export_name("td_l_request_url")
 pub fn td_l_request_url(i : Int32) -> String {
-  list_pool().map_or("", p => p.request_url(i))
+  request_text(false, i, 1)
 }
 
 ///|
 #export_name("td_l_request_headers")
 pub fn td_l_request_headers(i : Int32) -> String {
-  list_pool().map_or("", p => p.request_headers(i))
+  request_text(false, i, 2)
 }
 
 ///|
 #export_name("td_l_request_body")
 pub fn td_l_request_body(i : Int32) -> String {
-  list_pool().map_or("", p => p.request_body(i))
+  request_text(false, i, 3)
 }
 
 ///|
@@ -719,7 +748,5 @@ pub fn td_l_receive(
   ms : Int32,
   body : String,
 ) -> Int32 {
-  list_pool()
-  .map_or(false, p => p.receive(ticket, status, elapsed_ms=ms, body~))
-  .to_int()
+  receive_http(false, ticket, status, ms, body)
 }

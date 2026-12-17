@@ -177,6 +177,11 @@ pub fn SliceController::on_selected(
   let form = self.edit_form()
   let deletion = self.operation_form(DELETE_OP)
   guard deletion <= 0 || !self.forms.pinned(deletion) else { return }
+  self.sync_orphan()
+  if self.forms.slots.get(form) is Some({ orphaned: true, .. }) {
+    self.select_key(self.forms.task_of(form))
+    return
+  }
   if !self.stress && form > 0 && self.forms.task_of(form) == key {
     self.select_key(key)
     self.show_create(false)
@@ -231,7 +236,7 @@ fn SliceController::sync_pane_title(self : SliceController) -> Bool {
   } else if self.selected == "" {
     PANE_TITLE_NONE
   } else {
-    "\{self.selected} · no task to edit"
+    self.selected + " · no task to edit"
   }
   guard text != self.title else { return false }
   guard self.host.nb_rt_set_text(self.title_h, text) == @runtime_abi.OK else {
@@ -258,15 +263,19 @@ fn SliceController::advance_forms(
   self : SliceController,
   transport : &@transport.HttpTransport,
 ) -> Unit {
-  let flying = self
-    .write_forms()
-    .filter(form => form > 0 && self.forms.in_flight(form))
-  for form in flying {
-    self.shell.pending.insert(form)
+  let flying = []
+  for form in self.write_forms() {
+    if form > 0 && self.forms.in_flight(form) {
+      flying.push(form)
+      self.shell.pending.insert(form)
+    }
   }
   self.forms.pump(transport)
-  if flying.iter().any(form => !self.forms.in_flight(form)) {
-    self.feed.request()
+  for form in flying {
+    if !self.forms.in_flight(form) {
+      self.feed.request()
+      break
+    }
   }
 }
 
@@ -325,9 +334,9 @@ fn SliceController::banner_text(self : SliceController) -> String {
   let change = if self.last_change == "" {
     ""
   } else {
-    " · change #\{self.last_change}"
+    " · change #" + self.last_change
   }
-  "TaskDesk · \{count} tasks · SSE \{self.link}\{change}"
+  "TaskDesk · " + count.to_string() + " tasks · SSE " + self.link + change
 }
 
 ///|
@@ -385,6 +394,7 @@ pub fn SliceController::tick(
   match self.feed.pump(list_transport, now_ms) {
     Loaded => {
       self.rows_owed = true
+      self.sync_orphan()
       self.shell.record_read_notice(
         "Synced " + self.feed.rows().length().to_string() + " tasks",
       )

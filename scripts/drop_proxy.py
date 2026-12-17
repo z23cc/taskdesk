@@ -2,10 +2,9 @@
 """A transparent HTTP reverse proxy that can lose exactly one response.
 
 It exists to produce the one failure `op_binding` cannot be talked into faking:
-a write that really did commit, whose reply never reaches the client. Nothing is
-simulated below the socket -- the request is forwarded to the real server, the
-server's complete reply is read, and only then is the client's connection cut
-without a byte of it being written. The client sees a reset mid-transfer, which
+a write that really did commit, whose reply never reaches the client. The
+proxy forwards that request to the real server, reads the complete reply, then
+cuts the client's connection before sending any response bytes. The client sees a reset mid-transfer, which
 is `TransportOutcome::Lost`, which is `ResponseLost`, which freezes the intent
 under its original idempotency key.
 
@@ -22,6 +21,8 @@ Admin surface (same port, so a client needs one base URL):
     GET  /__state       a JSON snapshot, for debugging
     POST /__hold_list   hold the next GET /tasks until released
     POST /__fail_list   release the held GET /tasks with HTTP 503
+    POST /__fail_task   return HTTP 503 for the next task detail read
+    POST /__collide     return a key-collision fault for the next task write
 
 The gate is how the harness tells the desktop "the server has been killed,
 restarted and written to; go ahead and replay". Arming a drop closes it, so the
@@ -53,6 +54,18 @@ class Control:
         self.list_armed = False
         self.list_held = False
         self.list_release = threading.Event()
+        self.faults = set()
+
+    def arm_fault(self, kind):
+        with self.lock:
+            self.faults.add(kind)
+
+    def claim_fault(self, kind):
+        with self.lock:
+            if kind not in self.faults:
+                return False
+            self.faults.remove(kind)
+            return True
 
     def arm_drop(self):
         with self.lock:
@@ -196,6 +209,18 @@ class ProxyHandler(socketserver.StreamRequestHandler):
             self.control.list_release.wait(15)
             reply(self.wfile, 503, "Service Unavailable", b"retry the list\n")
             return
+        if path.startswith("/tasks/"):
+            if method == "GET" and self.control.claim_fault("fail_task"):
+                reply(self.wfile, 503, "Service Unavailable", b"retry the task read\n")
+                return
+            if method in WRITE_METHODS and self.control.claim_fault("collide"):
+                payload = json.dumps({
+                    "code": "idempotency.digest_mismatch",
+                    "message": "The key already belongs to different inputs",
+                    "write_outcome": "known",
+                }).encode()
+                reply(self.wfile, 409, "Conflict", payload, content_type="application/problem+json")
+                return
         self.relay(method, raw, body)
 
     def admin(self, method, path, headers):
@@ -212,6 +237,9 @@ class ProxyHandler(socketserver.StreamRequestHandler):
         elif route == "/__fail_list" and method == "POST":
             self.control.release_list()
             reply(self.wfile, 200, "OK", b"released\n")
+        elif route in ("/__fail_task", "/__collide") and method == "POST":
+            self.control.arm_fault(route[3:])
+            reply(self.wfile, 200, "OK", b"armed\n")
         elif route == "/__gate" and method == "GET":
             if self.control.is_gate_open():
                 reply(self.wfile, 200, "OK", b"open\n")

@@ -36,6 +36,7 @@ priv struct ShellState {
   mut create_pane_h : Int32
   mut ask_h : Int32
   mut confirm_h : Int32
+  recovery : RecoveryPanel
   pending : Set[Int32]
 }
 
@@ -66,6 +67,7 @@ fn ShellState::new() -> ShellState {
     create_pane_h: 0,
     ask_h: 0,
     confirm_h: 0,
+    recovery: RecoveryPanel::new(),
     pending: Set([]),
   }
 }
@@ -86,6 +88,7 @@ fn SliceController::mount_shell(self : SliceController) -> Unit {
   shell.confirm_h = host.box_handle_by_style(STYLE_DELETE_CONFIRM).unwrap_or(0)
   self.sync_copy_button()
   self.sync_panes()
+  self.mount_recovery()
 }
 
 ///|
@@ -193,7 +196,7 @@ fn SliceController::status_line(self : SliceController) -> String {
   let shell = self.shell
   // A refusal belongs to the form's current intent. An unresolved refusal
   // outranks ordinary feedback, which is shown in publication order.
-  let mut unresolved : FooterNotice? = None
+  let mut unresolved = FooterNotice::{ seq: 0UL, text: "", }
   for form, refusal in shell.refusals {
     if self.forms.submit_result(form) is Some(result) &&
       result.intent_id == refusal.intent &&
@@ -202,18 +205,19 @@ fn SliceController::status_line(self : SliceController) -> String {
         reason != RevisionConflict ||
         self.form_status(form) is Some({ has_conflict: true, .. })
       ) &&
-      refusal.notice.seq > unresolved.map_or(0UL, notice => notice.seq) {
-      unresolved = Some(refusal.notice)
+      refusal.notice.seq > unresolved.seq {
+      unresolved = refusal.notice
     }
   }
-  if unresolved is Some(notice) {
-    return notice.text
+  if unresolved.seq > 0UL {
+    return unresolved.text
   }
   let mut latest = shell.read_notice
-  for candidate in [shell.write_notice, shell.interaction_notice] {
-    if candidate is Some(notice) && notice.seq > latest.seq {
-      latest = notice
-    }
+  if shell.write_notice is Some(notice) && notice.seq > latest.seq {
+    latest = notice
+  }
+  if shell.interaction_notice is Some(notice) && notice.seq > latest.seq {
+    latest = notice
   }
   latest.text
 }
@@ -222,9 +226,11 @@ fn SliceController::status_line(self : SliceController) -> String {
 fn SliceController::shell_tick(self : SliceController) -> Bool {
   let shell = self.shell
   let block = self.forms.write_block()
-  for action in [shell.save_h, shell.create_h] {
+  let orphaned = self.forms.slots.get(self.edit_form())
+    is Some({ orphaned: true, .. })
+  for (action, enabled) in [(shell.save_h, !orphaned), (shell.create_h, true)] {
     if action > 0 {
-      self.host.set_action_enabled(action, block is None) |> ignore
+      self.host.set_action_enabled(action, enabled && block is None) |> ignore
     }
   }
   if shell.delete_h > 0 {
@@ -257,7 +263,7 @@ fn SliceController::shell_tick(self : SliceController) -> Bool {
     shell.shown_status = status
     changed = true
   }
-  changed
+  self.sync_recovery() || changed
 }
 
 ///|
@@ -265,10 +271,13 @@ fn SliceController::operation_form(
   self : SliceController,
   op : String,
 ) -> Int32 {
-  match self.forms.open_slots(op) {
-    [id, ..] => id
-    [] => 0
+  let mut oldest = 0
+  for id, slot in self.forms.slots {
+    if slot.op_name == op && (oldest == 0 || id < oldest) {
+      oldest = id
+    }
   }
+  oldest
 }
 
 ///|
@@ -282,17 +291,12 @@ fn SliceController::write_forms(self : SliceController) -> Array[Int32] {
 
 ///|
 pub fn SliceController::writes_in_flight(self : SliceController) -> Bool {
-  self.write_forms().iter().any(form => form > 0 && self.forms.in_flight(form))
-}
-
-///|
-fn SliceController::frozen_form(self : SliceController) -> Int32? {
   for form in self.write_forms() {
-    if self.form_status(form) is Some(status) && status.frozen_intent >= 0 {
-      return Some(status.frozen_intent)
+    if form > 0 && self.forms.in_flight(form) {
+      return true
     }
   }
-  None
+  false
 }
 
 ///|
@@ -389,6 +393,18 @@ pub fn SliceController::on_shell_action(
       self.shell.record_interaction_notice("Delete cancelled")
       self.sync_panes()
     }
+    "discard_draft" => self.discard_draft()
+    "retry_conflict" =>
+      self.forms.bridge.refresh_conflict(
+        self.forms.bridge_h(self.edit_form()),
+        (self.forms.clock)(),
+      )
+      |> ignore
+    "cancel_conflict" =>
+      @runtime_abi.FormPort::resolve_conflict(self.forms, self.edit_form(), 3)
+      |> ignore
+    "receipt_older" => self.move_receipt(1)
+    "receipt_newer" => self.move_receipt(-1)
     "copy_mcp" => self.copy_mcp()
     "toggle_theme" => self.toggle_theme()
     "filter_all" => self.set_filter("all")
@@ -406,8 +422,14 @@ pub fn SliceController::on_shell_action(
         "mark_reconciled" => 3
         _ => 4
       }
-      if self.frozen_form() is Some(intent) {
-        @runtime_abi.FormPort::resolve_frozen(self.forms, intent, code)
+      if self.frozen_write() is Some((form, kind)) &&
+        self.form_status(form) is Some(st) &&
+        (code != 1 || kind is OutcomeUnknown) {
+        @runtime_abi.FormPort::resolve_frozen(
+          self.forms,
+          st.frozen_intent,
+          code,
+        )
         |> ignore
       }
     }
@@ -446,13 +468,16 @@ fn SliceController::settle_shell_forms(self : SliceController) -> Unit {
     self.shell.pending.remove(form)
     self.shell.refusals.remove(form)
     match result.outcome {
-      Committed(receipt) =>
+      Committed(receipt) => {
+        self.update_receipts()
         self.apply_write_receipt(form, result.intent_id, receipt)
+      }
       Reconciled => {
         self.shell.record_write_notice("Marked the write reconciled")
         self.feed.request()
       }
       ReceiptUnavailable => {
+        self.update_receipts()
         self.shell.record_write_notice("Write settled; receipt unavailable")
         self.feed.request()
       }
@@ -484,22 +509,21 @@ fn SliceController::apply_write_receipt(
   intent_id : UInt64,
   receipt : @runtime_bridge.BridgeReceipt,
 ) -> Unit {
-  let seq = receipt.received_at_seq.to_string()
-  match receipt.op_name {
+  let label = match receipt.op_name {
     CREATE_OP => {
-      self.shell.record_write_notice("Created task (receipt #" + seq + ")")
       let reset = self.host.composing_form() != Some(form) &&
         self.forms.reset_committed_create(form, intent_id)
-      if parse_task_item(receipt.output) is Some(row) {
-        self.shell.record_write_notice(
-          "Created " + row.id + " (receipt #" + seq + ")",
-        )
-        if reset &&
-          self.can_replace_edit() &&
-          self.forms.retarget(self.edit_form(), row) {
-          self.select_key(row.id)
-          self.show_create(false)
+      match parse_task_item(receipt.output) {
+        Some(row) => {
+          if reset &&
+            self.can_replace_edit() &&
+            self.forms.retarget(self.edit_form(), row) {
+            self.select_key(row.id)
+            self.show_create(false)
+          }
+          "Created " + row.id
         }
+        None => "Created task"
       }
     }
     DELETE_OP => {
@@ -509,10 +533,11 @@ fn SliceController::apply_write_receipt(
         self.select_key("")
       }
       self.forms.clear(form, keep_draft=false) |> ignore
-      self.shell.record_write_notice(
-        "Deleted " + deleted + " (receipt #" + seq + ")",
-      )
+      "Deleted " + deleted
     }
-    _ => self.shell.record_write_notice("Saved (receipt #" + seq + ")")
+    _ => "Saved"
   }
+  self.shell.record_write_notice(
+    label + " (receipt #" + receipt.received_at_seq.to_string() + ")",
+  )
 }

@@ -10,6 +10,7 @@ export function TaskDeskSlice() {
   const [listFocus, setListFocus] = createSignal(0);
   const [detailFocus, setDetailFocus] = createSignal(0);
   const [paletteOpen, setPaletteOpen] = createSignal(false);
+  const [receiptsOpen, setReceiptsOpen] = createSignal(false);
   const [command, setCommand] = createSignal(0);
   // The host retargets this form to the selected task; the seed stays empty.
   const edit = openForm("tasks_update", "", {});
@@ -70,6 +71,7 @@ export function TaskDeskSlice() {
             {/* The host owns this title (style 24) and names the task the form
                 edits; script only mounts it. */}
             <Text styleId={24} text="Select a task" />
+            <Text styleId={52} text="" />
             <Text styleId={25} text="Title" />
             <FocusScope autoFocus={() => detailFocus() > 0 && detailFocus() % 2 === 0}>
               <Field form={edit} styleId={40} pointer="/title" widget="text" />
@@ -90,13 +92,17 @@ export function TaskDeskSlice() {
               <Button action="confirm_delete" styleId={22} label="Confirm Delete" onAction={handledByHost} />
               <Button action="cancel_delete" styleId={22} label="Cancel" onAction={handledByHost} />
             </Box>
-            <Show when="has_conflict" form={edit}>
-              <Text styleId={26} text="The task changed on the server." />
-              <Button action="conflict_reload" styleId={22} label="Reload Server"
+            <Text styleId={53} text="Task removed. Copy your edits before discarding." />
+            <Button action="discard_draft" styleId={54} label="Discard Draft" onAction={handledByHost} />
+            <Text styleId={55} text="The server task changed." />
+            <Box styleId={66}>
+              <Button action="conflict_reload" styleId={62} label="Reload Server"
                 onAction={() => resolveConflict(edit, "reload")} />
-              <Button action="conflict_keep" styleId={22} label="Rebase & Keep Mine"
+              <Button action="conflict_keep" styleId={63} label="Rebase & Keep Mine"
                 onAction={() => resolveConflict(edit, "rebase_keep")} />
-            </Show>
+              <Button action="retry_conflict" styleId={56} label="Retry Refresh" onAction={handledByHost} />
+              <Button action="cancel_conflict" styleId={57} label="Cancel Conflict" onAction={handledByHost} />
+            </Box>
           </Box>
           <Box styleId={32}>
             <Text styleId={25} text="New Task (POST /tasks)" />
@@ -113,12 +119,21 @@ export function TaskDeskSlice() {
             <Button action="submit_create" styleId={44} label="Create Task (POST)" onAction={handledByHost} />
             <Button action="back_to_edit" styleId={22} label="Back to Edit" onAction={handledByHost} />
           </Box>
-          <Show when="has_frozen">
-            <Text styleId={26} text="The last save has an unknown outcome." />
-            <Button action="replay_frozen" styleId={22} label="Replay Same Key" onAction={handledByHost} />
+          <Box styleId={64}>
+            <Text styleId={65} text="Write outcome unknown." />
+            <Button action="replay_frozen" styleId={61} label="Replay Same Key" onAction={handledByHost} />
             <Button action="reconcile_frozen" styleId={22} label="Reconcile Read" onAction={handledByHost} />
             <Button action="mark_reconciled" styleId={22} label="Mark Reconciled" onAction={handledByHost} />
             <Button action="abandon_frozen" styleId={22} label="Abandon" onAction={handledByHost} />
+          </Box>
+          <Button action="toggle_receipts" styleId={22} label="Receipts"
+            onAction={() => setReceiptsOpen(!receiptsOpen())} />
+          <Show when={receiptsOpen}>
+            <Text styleId={58} text="No receipts yet" />
+            <Box styleId={36}>
+              <Button action="receipt_older" styleId={22} label="Older Receipt" onAction={handledByHost} />
+              <Button action="receipt_newer" styleId={22} label="Newer Receipt" onAction={handledByHost} />
+            </Box>
           </Show>
         </FocusScope>
         <Show when={paletteOpen}>

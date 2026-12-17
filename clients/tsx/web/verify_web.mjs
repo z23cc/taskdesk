@@ -568,6 +568,11 @@ async function scenarios(page, url, env, tmp, h, browser) {
   if (await field("/title") !== "本地修改 local edit") throw new Error("web: the MCP write overwrote the dirty draft");
   await press("Save Task");
   await wait("the second 409", `__taskdesk.formStatus().has_conflict`);
+  if ((await env.proxy.admin("POST", "/__fail_task")).status !== 200) throw new Error("task read fault did not arm");
+  await press("Reload Server");
+  await press("Retry Refresh");
+  await wait("the retry snapshot", `__taskdesk.formStatus().has_conflict && !__taskdesk.formStatus().in_flight && Boolean(__b3.button("Reload Server"))`);
+  if (await field("/title") !== "本地修改 local edit") throw new Error("retry replaced the local draft");
   await press("Reload Server");
   await wait("the reload", `(() => { const s = __taskdesk.formStatus(); return !s.has_conflict && !s.dirty && __taskdesk.wasm.td_field("/title") === ${JSON.stringify(reloadSource)}; })()`);
   await wait("the title widget", `__b3.fieldAfter("Title").textContent === ${JSON.stringify(reloadSource)}`, 5_000);
@@ -658,6 +663,23 @@ async function scenarios(page, url, env, tmp, h, browser) {
     secret_has_value: (await status()).secret_has_value,
   };
   console.log(`[${browser}] B3_S4_REPLAYED ${JSON.stringify(seen.B3_S4_REPLAYED)}`);
+
+  const collisionDraft = "DT2 colliding draft";
+  await axSet(`__b3.fieldAfter("Title")`, collisionDraft);
+  if ((await env.proxy.admin("POST", "/__collide")).status !== 200) throw new Error("key collision did not arm");
+  await press("Save Task");
+  await wait("key collision", `__taskdesk.state().form.has_frozen && Boolean(__b3.byLabel("Key collision."))`);
+  if (await ev(`Boolean(__b3.button("Replay Same Key"))`)) throw new Error("key collision offered a replay");
+  await press("Abandon");
+  await wait("abandoned collision", `!__taskdesk.state().form.has_frozen`);
+  if (await field("/title") !== collisionDraft) throw new Error("abandoning the collision dropped the draft");
+  await press("Discard Draft");
+  await wait("discarded draft", `!__taskdesk.formStatus().dirty && __taskdesk.wasm.td_field("/title") === ${JSON.stringify(dropTitle)}`);
+  await press("Receipts");
+  await wait("receipt drawer", `[...document.querySelectorAll("#mirror [aria-label]")].some(node => /^#.*tasks_update/.test(node.getAttribute("aria-label")))`);
+  await press("Receipts");
+  seen.B3_DT2 = { collision_discard_receipts: true };
+  console.log(`[${browser}] B3_DT2 ${JSON.stringify(seen.B3_DT2)}`);
 
   const createdAudit = `audit-create-${nonce}`;
   seen.B3_DT1 = await verifyListShell(page, { wait, press, click, typeKeys, axSet, state, createdAudit, nonce });

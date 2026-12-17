@@ -166,11 +166,11 @@ pub fn TaskListFeed::pump(
     // event or reconnect asks again.
     Ok({ status: 401 | 403 as status, .. }) => {
       self.failures = self.failures + 1
-      self.last_error = "tasks_list HTTP \{status}"
+      self.last_error = "tasks_list HTTP " + status.to_string()
       self.wanted = false
       AccessRevoked
     }
-    Ok({ status, .. }) => failed("tasks_list HTTP \{status}")
+    Ok({ status, .. }) => failed("tasks_list HTTP " + status.to_string())
     Err(error) => failed(error.reason())
   }
 }

@@ -12,12 +12,12 @@ priv struct Slot {
   op_name : String
   mut bridge_h : Int32
   mut task_id : String
+  mut orphaned : Bool
 }
 
 ///|
 pub struct TaskForms {
   priv bridge : @runtime_bridge.RuntimeBridge
-  priv contracts : Map[String, @headless.OpContract]
   priv slots : Map[Int32, Slot]
   priv local_queries : Map[Int32, String]
   priv mut search_form : Int32
@@ -35,17 +35,6 @@ pub fn TaskForms::new(
 ) -> TaskForms {
   {
     bridge,
-    contracts: {
-      "tasks_update": @headless.OpContract::of_spec(
-        @td_spec.tasks_update_spec(),
-        contract_rev=CONTRACT_REV,
-        revision_pointer="/expected_revision",
-      ),
-      "tasks_create": @headless.OpContract::of_spec(
-        @td_spec.tasks_create_spec(),
-        contract_rev=CONTRACT_REV,
-      ),
-    },
     slots: Map([]),
     local_queries: Map([]),
     search_form: 0,
@@ -161,6 +150,7 @@ pub fn TaskForms::retarget(
   self.bridge.close_form(slot.bridge_h) |> ignore
   slot.bridge_h = next
   slot.task_id = row.id
+  slot.orphaned = false
   true
 }
 
@@ -202,14 +192,10 @@ fn TaskForms::write_block(self : TaskForms) -> String? {
       _ => "Save task"
     }
     if status.has_frozen {
-      return Some(
-        label + " is frozen. Replay, reconcile or abandon it before submitting.",
-      )
+      return Some(label + " is frozen. Resolve it first.")
     }
     if status.in_flight {
-      return Some(
-        label + " is in flight. Wait for it to finish before submitting.",
-      )
+      return Some(label + " is in flight. Wait for it to finish.")
     }
   }
   None
@@ -243,6 +229,7 @@ pub fn TaskForms::clear(
   self.bridge.close_form(slot.bridge_h) |> ignore
   slot.bridge_h = next
   slot.task_id = ""
+  slot.orphaned = false
   true
 }
 
@@ -276,6 +263,7 @@ pub fn TaskForms::refresh(
   }
   guard self.bridge.form_status(slot.bridge_h) is Some(st) &&
     !st.dirty &&
+    !st.secret_has_value &&
     !st.in_flight &&
     !st.has_conflict &&
     !st.has_frozen else {
@@ -322,20 +310,6 @@ pub fn TaskForms::pump(
 }
 
 ///|
-/// Whether `value` is the JSON text of a boolean schema at `pointer`.
-fn TaskForms::is_bool_pointer(
-  self : TaskForms,
-  op_name : String,
-  pointer : String,
-) -> Bool {
-  guard self.contracts.get(op_name) is Some(contract) &&
-    contract.schema_at(pointer) is Some(Object(schema)) else {
-    return false
-  }
-  schema.get("type") is Some(String("boolean"))
-}
-
-///|
 pub impl @runtime_abi.FormPort for TaskForms with fn pointer_kind(
   self,
   op_name,
@@ -378,7 +352,7 @@ pub impl @runtime_abi.FormPort for TaskForms with fn open_form(
     return if h == 0 { @runtime_abi.ERR_INVALID_ARG } else { h }
   }
   let id = self.next_form_id()
-  self.slots[id] = { op_name, bridge_h: h, task_id: "", }
+  self.slots[id] = { op_name, bridge_h: h, task_id: "", orphaned: false, }
   id
 }
 
@@ -429,7 +403,8 @@ pub impl @runtime_abi.FormPort for TaskForms with fn write_field(
     (slot.task_id != "" || slot.op_name == CREATE_OP) else {
     return
   }
-  if self.is_bool_pointer(slot.op_name, pointer) {
+  if pointer == "/needs_review" &&
+    (slot.op_name == EDIT_OP || slot.op_name == CREATE_OP) {
     self.bridge.apply_bool_edit(slot.bridge_h, pointer, value == "true")
     |> ignore
   } else {
@@ -468,7 +443,9 @@ pub impl @runtime_abi.FormPort for TaskForms with fn submit_form(self, form) {
   guard slot.task_id != "" || slot.op_name == CREATE_OP else {
     return @runtime_abi.OK
   }
-  guard self.write_block() is None else { return @runtime_abi.OK }
+  guard !slot.orphaned && self.write_block() is None else {
+    return @runtime_abi.OK
+  }
   self.bridge.submit_form(slot.bridge_h, (self.clock)())
 }
 
