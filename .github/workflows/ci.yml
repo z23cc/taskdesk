@@ -167,6 +167,14 @@ jobs:
         working-directory: taskdesk
         run: node clients/tsx/verify_b3_e2e.mjs --skip-build
 
+      # Runs after the builds so the verifier fault cases execute; cases whose build, Chrome or
+      # macOS host is missing skip with a reason.
+      - name: Test the shared process harness, verifier faults and the pre-merge gate
+        working-directory: taskdesk
+        run: |
+          python3 -B -m unittest scripts/test_proc_harness_faults.py -v
+          node --test scripts/test_proc_harness_faults.mjs
+
       # Headless gate only (recorder window, no NSWindow/Metal). The windowed
       # cold-start gate (< 250 ms, real window) needs a GUI session: nativebit's
       # own macos-host job opens no windows (its windowed W0 bench is the
