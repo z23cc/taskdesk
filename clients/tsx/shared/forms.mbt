@@ -19,7 +19,8 @@ pub struct TaskForms {
   priv bridge : @runtime_bridge.RuntimeBridge
   priv contracts : Map[String, @headless.OpContract]
   priv slots : Map[Int32, Slot]
-  priv palette_queries : Map[Int32, String]
+  priv local_queries : Map[Int32, String]
+  priv mut search_form : Int32
   priv mut next_id : Int32
   priv clock : () -> UInt64
 }
@@ -40,9 +41,14 @@ pub fn TaskForms::new(
         contract_rev=CONTRACT_REV,
         revision_pointer="/expected_revision",
       ),
+      "tasks_create": @headless.OpContract::of_spec(
+        @td_spec.tasks_create_spec(),
+        contract_rev=CONTRACT_REV,
+      ),
     },
     slots: Map([]),
-    palette_queries: Map([]),
+    local_queries: Map([]),
+    search_form: 0,
     next_id: 1,
     clock,
   }
@@ -55,9 +61,24 @@ const PALETTE_OP = "command_palette"
 const PALETTE_QUERY = "/query"
 
 ///|
+const SEARCH_OP = "task_search"
+
+///|
+fn is_local_form(op : String) -> Bool {
+  op == PALETTE_OP || op == SEARCH_OP
+}
+
+///|
+fn TaskForms::search(self : TaskForms) -> String {
+  self.local_queries.get(self.search_form).unwrap_or("")
+}
+
+///|
 pub fn TaskForms::reset_palette_query(self : TaskForms) -> Unit {
-  for id in self.palette_queries.keys().collect() {
-    self.palette_queries[id] = ""
+  for id in self.local_queries.keys().collect() {
+    if id != self.search_form {
+      self.local_queries[id] = ""
+    }
   }
 }
 
@@ -130,13 +151,35 @@ pub fn TaskForms::retarget(
   let next = self.bridge.open_form(
     slot.op_name,
     row.revision.to_string(),
-    edit_seed(row),
+    if slot.op_name == DELETE_OP {
+      delete_seed(row)
+    } else {
+      edit_seed(row)
+    },
   )
   guard next > 0 else { return false }
   self.bridge.close_form(slot.bridge_h) |> ignore
   slot.bridge_h = next
   slot.task_id = row.id
   true
+}
+
+///|
+fn TaskForms::reset_create(self : TaskForms, form : Int32) -> Unit {
+  guard self.slots.get(form) is Some(slot) else { return }
+  let next = self.bridge.open_form(CREATE_OP, "", create_seed())
+  if next > 0 {
+    self.bridge.close_form(slot.bridge_h) |> ignore
+    slot.bridge_h = next
+  }
+}
+
+///|
+fn TaskForms::submit_result(
+  self : TaskForms,
+  form : Int32,
+) -> @runtime_bridge.BridgeSubmitResult? {
+  self.bridge.submit_result(self.bridge_h(form))
 }
 
 ///|
@@ -265,7 +308,7 @@ pub impl @runtime_abi.FormPort for TaskForms with fn pointer_kind(
   op_name,
   pointer,
 ) {
-  if op_name == PALETTE_OP {
+  if is_local_form(op_name) {
     return if pointer == PALETTE_QUERY { Readable } else { Unknown }
   }
   match self.bridge.op_pointer_kind(op_name, pointer) {
@@ -282,12 +325,22 @@ pub impl @runtime_abi.FormPort for TaskForms with fn open_form(
   base_revision,
   seed,
 ) {
-  if op_name == PALETTE_OP {
+  if is_local_form(op_name) {
     let id = self.next_form_id()
-    self.palette_queries[id] = ""
+    self.local_queries[id] = ""
+    if op_name == SEARCH_OP {
+      self.search_form = id
+    }
     return id
   }
-  let h = self.bridge.open_form(op_name, base_revision, seed.stringify())
+  let seed = if op_name == CREATE_OP &&
+    seed is Object(fields) &&
+    fields.is_empty() {
+    create_seed()
+  } else {
+    seed.stringify()
+  }
+  let h = self.bridge.open_form(op_name, base_revision, seed)
   if h <= 0 {
     return if h == 0 { @runtime_abi.ERR_INVALID_ARG } else { h }
   }
@@ -298,8 +351,11 @@ pub impl @runtime_abi.FormPort for TaskForms with fn open_form(
 
 ///|
 pub impl @runtime_abi.FormPort for TaskForms with fn close_form(self, form) {
-  if self.palette_queries.contains(form) {
-    self.palette_queries.remove(form)
+  if self.local_queries.contains(form) {
+    self.local_queries.remove(form)
+    if form == self.search_form {
+      self.search_form = 0
+    }
     return @runtime_abi.OK
   }
   guard self.slots.get(form) is Some(slot) else {
@@ -315,7 +371,7 @@ pub impl @runtime_abi.FormPort for TaskForms with fn read_field(
   form,
   pointer,
 ) {
-  if self.palette_queries.get(form) is Some(query) {
+  if self.local_queries.get(form) is Some(query) {
     return if pointer == PALETTE_QUERY { query } else { "" }
   }
   self.bridge.read_field(self.bridge_h(form), pointer).unwrap_or("")
@@ -328,15 +384,18 @@ pub impl @runtime_abi.FormPort for TaskForms with fn write_field(
   pointer,
   value,
 ) {
-  if self.palette_queries.contains(form) {
+  if self.local_queries.contains(form) {
     if pointer == PALETTE_QUERY {
-      self.palette_queries[form] = value
+      self.local_queries[form] = value
     }
     return
   }
   // A slot on no task takes no edits: its draft stays clean, and the next
   // form sync puts the widget back.
-  guard self.slots.get(form) is Some(slot) && slot.task_id != "" else { return }
+  guard self.slots.get(form) is Some(slot) &&
+    (slot.task_id != "" || slot.op_name == CREATE_OP) else {
+    return
+  }
   if self.is_bool_pointer(slot.op_name, pointer) {
     self.bridge.apply_bool_edit(slot.bridge_h, pointer, value == "true")
     |> ignore
@@ -352,7 +411,10 @@ pub impl @runtime_abi.FormPort for TaskForms with fn write_secret(
   pointer,
   value,
 ) {
-  guard self.slots.get(form) is Some(slot) && slot.task_id != "" else { return }
+  guard self.slots.get(form) is Some(slot) &&
+    (slot.task_id != "" || slot.op_name == CREATE_OP) else {
+    return
+  }
   // The plaintext exists only inside this closure, on its way into the
   // bridge's isolated secret store.
   value.with_plaintext(text => {
@@ -362,7 +424,7 @@ pub impl @runtime_abi.FormPort for TaskForms with fn write_secret(
 
 ///|
 pub impl @runtime_abi.FormPort for TaskForms with fn submit_form(self, form) {
-  if self.palette_queries.contains(form) {
+  if self.local_queries.contains(form) {
     return @runtime_abi.ERR_INVALID_ARG
   }
   guard self.slots.get(form) is Some(slot) else {
@@ -370,7 +432,12 @@ pub impl @runtime_abi.FormPort for TaskForms with fn submit_form(self, form) {
   }
   // A slot on no task (before the first selection, or cleared by a row with
   // no task) has nothing to save: pressing Save is a no-op, not a failure.
-  guard slot.task_id != "" else { return @runtime_abi.OK }
+  guard slot.task_id != "" || slot.op_name == CREATE_OP else {
+    return @runtime_abi.OK
+  }
+  guard !self.slots.iter().any(entry => entry.0 != form && self.pinned(entry.0)) else {
+    return @runtime_abi.OK
+  }
   self.bridge.submit_form(slot.bridge_h, (self.clock)())
 }
 

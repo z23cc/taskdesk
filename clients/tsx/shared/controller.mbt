@@ -28,6 +28,7 @@ pub struct SliceController {
   priv host : @runtime_abi.RuntimeHost
   priv forms : TaskForms
   priv feed : TaskListFeed
+  priv shell : ShellState
   priv mut list_h : Int32
   priv mut banner_h : Int32
   priv mut banner : String
@@ -54,6 +55,7 @@ pub fn SliceController::new(
     host,
     forms,
     feed,
+    shell: ShellState::new(),
     list_h: 0,
     banner_h: 0,
     banner: "",
@@ -114,10 +116,7 @@ pub fn SliceController::banner(self : SliceController) -> String {
 ///|
 /// The one form script opened, `0` before mount.
 pub fn SliceController::edit_form(self : SliceController) -> Int32 {
-  match self.forms.open_slots(EDIT_OP) {
-    [id, ..] => id
-    [] => 0
-  }
+  self.operation_form(EDIT_OP)
 }
 
 ///|
@@ -146,7 +145,16 @@ pub fn SliceController::on_mounted(self : SliceController) -> Unit {
       STYLE_BANNER,
     )
   }
+  self.mount_shell()
   self.feed.request()
+}
+
+///|
+fn SliceController::select_key(self : SliceController, key : String) -> Unit {
+  self.selected = key
+  if self.list_h > 0 {
+    self.host.nb_rt_vlist_set_selected(self.list_h, key) |> ignore
+  }
 }
 
 ///|
@@ -167,8 +175,11 @@ pub fn SliceController::on_selected(
   key : String,
 ) -> Unit {
   let form = self.edit_form()
+  let deletion = self.operation_form(DELETE_OP)
+  guard deletion <= 0 || !self.forms.pinned(deletion) else { return }
   if !self.stress && form > 0 && self.forms.task_of(form) == key {
-    self.selected = key
+    self.select_key(key)
+    self.show_create(false)
     self.refresh_form() |> ignore
     self.sync_pane_title() |> ignore
     return
@@ -186,7 +197,17 @@ pub fn SliceController::on_selected(
     }
   }
   if accepted {
-    self.selected = key
+    self.select_key(key)
+    if !self.stress && self.feed.find(key) is Some(row) {
+      self.show_create(false)
+      self.shell.status = "Selected " +
+        row.id +
+        " (r" +
+        row.revision.to_string() +
+        ", by " +
+        row.updated_by +
+        ")"
+    }
   } else {
     self.retarget_refusals = self.retarget_refusals + 1
     if self.list_h > 0 {
@@ -226,12 +247,17 @@ pub fn SliceController::pump_forms(
   self : SliceController,
   transport : &@transport.HttpTransport,
 ) -> Unit {
-  let form = self.edit_form()
-  let flying = form > 0 && self.forms.in_flight(form)
+  let flying = self
+    .write_forms()
+    .filter(form => form > 0 && self.forms.in_flight(form))
+  for form in flying {
+    self.shell.pending.insert(form)
+  }
   self.forms.pump(transport)
-  if flying && !self.forms.in_flight(form) {
+  if flying.iter().any(form => !self.forms.in_flight(form)) {
     self.feed.request()
   }
+  self.settle_shell_forms()
 }
 
 ///|
@@ -349,14 +375,24 @@ pub fn SliceController::tick(
   self.pump_forms(bridge_transport)
   if self.feed.pump(list_transport, now_ms) {
     self.rows_owed = true
+    if self.shell.status == "Connecting to TaskDesk..." ||
+      self.shell.status == "Refreshing GET /tasks..." {
+      self.shell.status = "Synced " +
+        self.feed.rows().length().to_string() +
+        " tasks"
+    }
   }
   // Every tick, not only when a read lands: a draft that was dirty or
   // composing then may since have settled.
-  let mut changed = self.refresh_form() || self.form_status(form) != before
+  let reloaded = self.refresh_form()
+  let shell_changed = self.shell_tick()
+  let mut changed = reloaded ||
+    self.form_status(form) != before ||
+    shell_changed
   if self.rows_ready() {
     let rc = self.host.nb_rt_vlist_set_rows_json(
       self.list_h,
-      rows_json(self.feed.rows()),
+      rows_json(self.filtered_rows()),
     )
     if rc == @runtime_abi.OK {
       self.rows_owed = false
@@ -424,6 +460,16 @@ pub fn SliceController::state_json(self : SliceController) -> String {
   }
   Json::object({
     "list_h": Json::number(self.list_h.to_double()),
+    "list_height": Json::number(self.shell.list_height.to_double()),
+    "filter": Json::string(self.shell.filter),
+    "search": Json::string(self.shell.query),
+    "dark": Json::boolean(self.shell.dark),
+    "creating": Json::boolean(self.shell.creating),
+    "confirming_delete": Json::string(self.shell.confirming.unwrap_or("")),
+    "status_line": Json::string(self.shell.status),
+    "visible_rows": Json::array(
+      self.filtered_rows().map(row => Json::string(row.id)),
+    ),
     "stress": Json::boolean(self.stress),
     "rows": Json::array(
       self.feed

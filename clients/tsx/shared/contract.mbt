@@ -11,6 +11,57 @@ pub const CONTRACT_REV : String = "taskdesk-tsx-1"
 pub const EDIT_OP : String = "tasks_update"
 
 ///|
+const CREATE_OP = "tasks_create"
+
+///|
+const DELETE_OP = "tasks_delete"
+
+///|
+fn create_seed() -> String {
+  let seed =
+    #|{"title":"","status":"open","priority":3,"needs_review":false}
+  seed
+}
+
+///|
+fn delete_seed(row : TaskRow) -> String {
+  Json::object({ "id": Json::string(row.id) }).stringify()
+}
+
+///|
+fn filter_tasks(
+  rows : Array[TaskRow],
+  query : String,
+  status : String,
+) -> Array[TaskRow] {
+  let needle = query.trim().to_lower()
+  rows.filter(row => {
+    (status == "all" || row.status == status) &&
+    (
+      needle == "" ||
+      row.title.to_lower().contains(needle) ||
+      row.id.to_lower().contains(needle)
+    )
+  })
+}
+
+///|
+fn shell_quote(value : String) -> String {
+  "'" + value.replace_all(old="'", new="'\\''") + "'"
+}
+
+///|
+fn stdio_mcp_command(server : String, db : String) -> String? {
+  guard server != "" && db != "" else { return None }
+  Some(
+    shell_quote(server) +
+    " --stdio --db " +
+    shell_quote(db) +
+    " --subject agent-stdio",
+  )
+}
+
+///|
 /// The contract's `writeOnly` field names. No row template may bind one, and
 /// no seed may carry one.
 pub fn write_only_fields() -> Array[String] {

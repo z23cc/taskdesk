@@ -102,7 +102,7 @@ async function listen(handler) {
   return server;
 }
 
-async function proxy(t, upstreamPort) {
+async function proxy(t, upstreamPort, options = {}) {
   const server = await startServer({
     listen: 0,
     upstreamHost: LOOPBACK,
@@ -110,6 +110,7 @@ async function proxy(t, upstreamPort) {
     token: TOKEN,
     wasm: "unused-test-fixture.wasm",
     nativebit: ".",
+    ...options,
   });
   t.after(() => close(server));
   return server.address().port;
@@ -333,5 +334,22 @@ test("config returns a token in non-cacheable JSON and the server emits no token
     const res = await send(port, path);
     assertResponse(res, code);
     assert.ok(!(await read(res)).includes(TOKEN));
+  }
+});
+
+test("config exposes STDIO MCP only when both paths are provided", { timeout: 5_000 }, async (t) => {
+  const server = "/path with spaces/taskdesk";
+  const db = "/tasks/it's a db.sqlite";
+  const options = parseArgs(["--upstream", "127.0.0.1:8787", "--server-bin", server, "--db", db]);
+  assert.equal(options.serverBin, server);
+  assert.equal(options.db, db);
+  for (const [paths, expected] of [
+    [{ serverBin: server }, { token: TOKEN }],
+    [{ serverBin: server, db }, { token: TOKEN, mcp: { server, db } }],
+  ]) {
+    const port = await proxy(t, 0, paths);
+    const config = await send(port, "/config.json");
+    assertResponse(config, 200);
+    assert.deepEqual(JSON.parse(await read(config)), expected);
   }
 });

@@ -1,12 +1,11 @@
 import {
   Box, Button, Field, FocusScope, Keymap, SecretField, Show, Text, VirtualList,
-  createSignal, openForm, readFormStatus, resolveConflict, resolveFrozen, submitForm,
+  createSignal, openForm, resolveConflict, submitForm,
 } from "@nativebit/tsx";
 
 // One source for both hosts: macOS runs it in QuickJS-NG, the Web in the
 // browser's own engine. The host feeds the task list and owns every field buffer.
 export function TaskDeskSlice() {
-  const [selectedId, setSelectedId] = createSignal("");
   const [stress, setStress] = createSignal(false);
   const [listFocus, setListFocus] = createSignal(0);
   const [detailFocus, setDetailFocus] = createSignal(0);
@@ -15,6 +14,10 @@ export function TaskDeskSlice() {
   // The host retargets this form to the selected task; the seed stays empty.
   const edit = openForm("tasks_update", "", {});
   const palette = openForm("command_palette", "", {});
+  const create = openForm("tasks_create", "", {});
+  const search = openForm("task_search", "", {});
+  openForm("tasks_delete", "", {});
+  const handledByHost = () => {};
   const commands = ["Save Task", "Focus task list", "Focus task details"];
   // Alternate the pane and its first control's scope to request focus even
   // when the user clicked out of the pane since the last shortcut.
@@ -24,102 +27,131 @@ export function TaskDeskSlice() {
 
   return [
     <Keymap bindings={{ "Mod+S": "submit_edit", "Mod+K": "open_palette", F6: "focus_detail" }} />,
-    <Box layout="row-split" styleId={20}>
-      <FocusScope layout="list-pane" styleId={21} autoFocus={() => listFocus() % 2 === 1}>
-        <Keymap bindings={{ F6: "focus_detail" }} onAction={focusDetail} />
-        <FocusScope autoFocus={() => listFocus() > 0 && listFocus() % 2 === 0}>
-          <Button action="toggle_stress" styleId={22}
-            label={() => stress() ? "Live tasks" : "100k stress"}
-            onAction={() => setStress(!stress())} />
-        </FocusScope>
-        <VirtualList id="task_list" templateId="task_row" rowHeight={44} viewportHeight={440}
-          styleId={1} selectedStyleId={2} source={stress} selected={selectedId}
-          rowTemplate={{
-            primary: { kind: "text", field: "title", styleId: 10 },
-            meta: { kind: "text", field: "status", styleId: 11 },
-            priority: { kind: "badge", field: "priority", prefix: "P", styleId: 12 },
-            reviewBadge: { kind: "bool_badge", field: "needs_review", trueLabel: "REVIEW", styleId: 13 },
-            onClickAction: "select_task",
-          }}
-          onAction={(action, rowKey) => {
-            if (action !== "select_task") return;
-            // The host refuses the same selections and keeps the form on its
-            // task: a write in flight or frozen pins it, and a stress row has
-            // no task, so a draft with edits keeps the selection where it is.
-            const status = readFormStatus(edit);
-            if (status.in_flight || status.has_frozen) return;
-            if (stress() && (status.dirty || status.secret_has_value || status.has_conflict)) return;
-            setSelectedId(rowKey);
-          }} />
-        <Button action="open_palette" styleId={22} label="Commands"
-          onAction={() => { setCommand(0); setPaletteOpen(true); }} />
-      </FocusScope>
-      <FocusScope layout="detail-pane" styleId={23} autoFocus={() => detailFocus() % 2 === 1}>
-        <Keymap bindings={{ F6: "focus_list" }} onAction={focusList} />
-        {/* The host owns this title (style 24) and names the task the form
-            edits; script only mounts it. */}
-        <Text styleId={24} text="Select a task" />
-        <Text styleId={25} text="Title" />
-        <FocusScope autoFocus={() => detailFocus() > 0 && detailFocus() % 2 === 0}>
-          <Field form={edit} pointer="/title" widget="text" />
-        </FocusScope>
-        <Text styleId={25} text="Status" />
-        <Field form={edit} pointer="/status" widget="enum" />
-        <Text styleId={25} text="Priority" />
-        <Field form={edit} pointer="/priority" widget="stepper" />
-        <Text styleId={25} text="Needs review" />
-        <Field form={edit} pointer="/needs_review" widget="checkbox" />
-        <Text styleId={25} text="Audit note" />
-        <SecretField form={edit} pointer="/audit_note" />
-        <Button action="submit_edit" styleId={22} label="Save Task" onAction={save} />
-        <Show when="has_conflict" form={edit}>
-          <Text styleId={26} text="The task changed on the server." />
-          <Button action="conflict_reload" styleId={22} label="Reload Server"
-            onAction={() => resolveConflict(edit, "reload")} />
-          <Button action="conflict_keep" styleId={22} label="Rebase & Keep Mine"
-            onAction={() => resolveConflict(edit, "rebase_keep")} />
-        </Show>
-        <Show when="has_frozen" form={edit}>
-          <Text styleId={26} text="The last save has an unknown outcome." />
-          <Button action="replay_frozen" styleId={22} label="Replay Same Key"
-            onAction={() => resolveFrozen(readFormStatus(edit).frozen_intent_h, "replay_same_key")} />
-          <Button action="reconcile_frozen" styleId={22} label="Reconcile Read"
-            onAction={() => resolveFrozen(readFormStatus(edit).frozen_intent_h, "reconcile_read")} />
-          <Button action="mark_reconciled" styleId={22} label="Mark Reconciled"
-            onAction={() => resolveFrozen(readFormStatus(edit).frozen_intent_h, "mark_reconciled")} />
-          <Button action="abandon_frozen" styleId={22} label="Abandon"
-            onAction={() => resolveFrozen(readFormStatus(edit).frozen_intent_h, "abandon")} />
-        </Show>
-      </FocusScope>
-      <Show when={paletteOpen}>
-        <FocusScope layout="command-palette" styleId={28} trap autoFocus restoreFocus>
-          <Keymap bindings={{
-            Escape: "close_palette", Enter: "run_palette",
-            Up: "previous_command", Down: "next_command",
-          }} onAction={(action) => {
-            if (action === "previous_command" || action === "next_command") {
-              const step = action === "next_command" ? 1 : commands.length - 1;
-              setCommand((command() + step) % commands.length);
-              return;
-            }
-            setPaletteOpen(false);
-            if (action === "run_palette") {
-              if (command() === 0) save();
-              else if (command() === 1) focusList();
-              else focusDetail();
-            }
-          }} />
-          <Text text="Command palette" />
-          <Text styleId={25} text="Command input" />
-          <Field form={palette} pointer="/query" />
-          <Text styleId={25} text="Tab to commands, then ↑ or ↓ to select" />
-          <Button action="run_palette" styleId={22} label={() => "Run " + commands[command()]} />
-          <FocusScope>
-            <Keymap bindings={{ Enter: "close_palette" }} />
-            <Button action="close_palette" styleId={22} label="Close" />
+    <Box styleId={30}>
+      <Box styleId={29}>
+        <Button action="refresh_tasks" styleId={22} label="Refresh" onAction={handledByHost} />
+        <Button action="new_task" styleId={22} label="+ New Task" onAction={handledByHost} />
+        <Button action="copy_mcp" styleId={39} label="Copy STDIO MCP Cmd" onAction={handledByHost} />
+        <Button action="toggle_theme" styleId={38} label="Dark" onAction={handledByHost} />
+      </Box>
+      <Box layout="row-split" styleId={20}>
+        <FocusScope layout="list-pane" styleId={21} autoFocus={() => listFocus() % 2 === 1}>
+          <Keymap bindings={{ F6: "focus_detail" }} onAction={focusDetail} />
+          <FocusScope autoFocus={() => listFocus() > 0 && listFocus() % 2 === 0}>
+            <Button action="toggle_stress" styleId={22}
+              label={() => stress() ? "Live tasks" : "100k stress"}
+              onAction={() => setStress(!stress())} />
           </FocusScope>
+          <Text styleId={25} text="Search title or ID" />
+          <Field form={search} pointer="/query" styleId={40} />
+          <Box styleId={36}>
+            <Button action="filter_all" styleId={45} label="All" onAction={handledByHost} />
+            <Button action="filter_open" styleId={46} label="Open" onAction={handledByHost} />
+            <Button action="filter_in_progress" styleId={47} label="In Progress" onAction={handledByHost} />
+            <Button action="filter_blocked" styleId={48} label="Blocked" onAction={handledByHost} />
+            <Button action="filter_done" styleId={49} label="Done" onAction={handledByHost} />
+          </Box>
+          <VirtualList id="task_list" templateId="task_row" rowHeight={44}
+            styleId={1} selectedStyleId={2} source={stress}
+            rowTemplate={{
+              primary: { kind: "text", field: "title", styleId: 10 },
+              meta: { kind: "text", field: "status", styleId: 11 },
+              priority: { kind: "badge", field: "priority", prefix: "P", styleId: 12 },
+              reviewBadge: { kind: "bool_badge", field: "needs_review", trueLabel: "REVIEW", styleId: 13 },
+              onClickAction: "select_task",
+            }}
+            onAction={handledByHost} />
+          <Button action="open_palette" styleId={22} label="Commands"
+            onAction={() => { setCommand(0); setPaletteOpen(true); }} />
         </FocusScope>
-      </Show>
+        <FocusScope layout="detail-pane" styleId={23} autoFocus={() => detailFocus() % 2 === 1}>
+          <Keymap bindings={{ F6: "focus_list" }} onAction={focusList} />
+          <Box styleId={31}>
+            {/* The host owns this title (style 24) and names the task the form
+                edits; script only mounts it. */}
+            <Text styleId={24} text="Select a task" />
+            <Text styleId={25} text="Title" />
+            <FocusScope autoFocus={() => detailFocus() > 0 && detailFocus() % 2 === 0}>
+              <Field form={edit} styleId={40} pointer="/title" widget="text" />
+            </FocusScope>
+            <Text styleId={25} text="Status" />
+            <Field form={edit} styleId={40} pointer="/status" widget="enum" />
+            <Text styleId={25} text="Priority" />
+            <Field form={edit} styleId={40} pointer="/priority" widget="stepper" />
+            <Text styleId={25} text="Needs review" />
+            <Field form={edit} styleId={40} pointer="/needs_review" widget="checkbox" />
+            <Text styleId={25} text="Audit note" />
+            <SecretField form={edit} styleId={40} pointer="/audit_note" />
+            <Button action="submit_edit" styleId={22} label="Save Task" onAction={save} />
+            <Box styleId={34}>
+              <Button action="ask_delete" styleId={42} label="Delete Task" onAction={handledByHost} />
+            </Box>
+            <Box styleId={33}>
+              <Button action="confirm_delete" styleId={22} label="Confirm Delete" onAction={handledByHost} />
+              <Button action="cancel_delete" styleId={22} label="Cancel" onAction={handledByHost} />
+            </Box>
+            <Show when="has_conflict" form={edit}>
+              <Text styleId={26} text="The task changed on the server." />
+              <Button action="conflict_reload" styleId={22} label="Reload Server"
+                onAction={() => resolveConflict(edit, "reload")} />
+              <Button action="conflict_keep" styleId={22} label="Rebase & Keep Mine"
+                onAction={() => resolveConflict(edit, "rebase_keep")} />
+            </Show>
+          </Box>
+          <Box styleId={32}>
+            <Text styleId={25} text="New Task (POST /tasks)" />
+            <Text styleId={25} text="Title (3–120 characters)" />
+            <Field form={create} pointer="/title" widget="text" styleId={40} />
+            <Text styleId={25} text="Initial status" />
+            <Field form={create} pointer="/status" widget="enum" styleId={40} />
+            <Text styleId={25} text="Priority (1 highest, 5 lowest)" />
+            <Field form={create} pointer="/priority" widget="stepper" styleId={40} />
+            <Text styleId={25} text="Needs human review" />
+            <Field form={create} pointer="/needs_review" widget="checkbox" styleId={40} />
+            <Text styleId={25} text="Audit note (write-only)" />
+            <SecretField form={create} pointer="/audit_note" styleId={40} />
+            <Button action="submit_create" styleId={22} label="Create Task (POST)" onAction={handledByHost} />
+            <Button action="back_to_edit" styleId={22} label="Back to Edit" onAction={handledByHost} />
+          </Box>
+          <Show when="has_frozen">
+            <Text styleId={26} text="The last save has an unknown outcome." />
+            <Button action="replay_frozen" styleId={22} label="Replay Same Key" onAction={handledByHost} />
+            <Button action="reconcile_frozen" styleId={22} label="Reconcile Read" onAction={handledByHost} />
+            <Button action="mark_reconciled" styleId={22} label="Mark Reconciled" onAction={handledByHost} />
+            <Button action="abandon_frozen" styleId={22} label="Abandon" onAction={handledByHost} />
+          </Show>
+        </FocusScope>
+        <Show when={paletteOpen}>
+          <FocusScope layout="command-palette" styleId={28} trap autoFocus restoreFocus>
+            <Keymap bindings={{
+              Escape: "close_palette", Enter: "run_palette",
+              Up: "previous_command", Down: "next_command",
+            }} onAction={(action) => {
+              if (action === "previous_command" || action === "next_command") {
+                const step = action === "next_command" ? 1 : commands.length - 1;
+                setCommand((command() + step) % commands.length);
+                return;
+              }
+              setPaletteOpen(false);
+              if (action === "run_palette") {
+                if (command() === 0) save();
+                else if (command() === 1) focusList();
+                else focusDetail();
+              }
+            }} />
+            <Text text="Command palette" />
+            <Text styleId={25} text="Command input" />
+            <Field form={palette} pointer="/query" styleId={40} />
+            <Text styleId={25} text="Tab to commands, then ↑ or ↓ to select" />
+            <Button action="run_palette" styleId={22} label={() => "Run " + commands[command()]} />
+            <FocusScope>
+              <Keymap bindings={{ Enter: "close_palette" }} />
+              <Button action="close_palette" styleId={22} label="Close" />
+            </FocusScope>
+          </FocusScope>
+        </Show>
+      </Box>
+      <Text styleId={37} text="" />
     </Box>,
   ];
 }

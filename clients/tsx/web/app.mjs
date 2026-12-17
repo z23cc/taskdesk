@@ -23,7 +23,7 @@ app.dispatch = (...args) => {
   dispatches.push([args[0], args[1]]);
   if (dispatches.length > 32) dispatches.shift();
   const rc = dispatch(...args);
-  if (rc === 0 && args[0] === "open_palette") wasm.td_reset_palette();
+  if (rc === 0) wasm.td_action(args[0], args[1]);
   return rc;
 };
 const canvas = document.querySelector("#surface");
@@ -41,6 +41,7 @@ const wasm = session.exports;
 if (wasm.td_init(location.origin, "tsx-web-" + crypto.randomUUID()) !== 0) {
   throw new Error("td_init refused");
 }
+wasm.td_configure_mcp(config.mcp?.server ?? "", config.mcp?.db ?? "");
 
 const authorization = "Authorization: Bearer " + config.token;
 

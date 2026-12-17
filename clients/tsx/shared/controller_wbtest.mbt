@@ -16,6 +16,9 @@ impl @runtime_abi.BundlePort for MountBundle with fn mount(self, scope, node) {
   guard self.host.val is Some(host) else { return -1 }
   let form = host.nb_rt_open_form(EDIT_OP, "", "{}")
   guard form > 0 else { return form }
+  for op in [CREATE_OP, DELETE_OP, SEARCH_OP] {
+    guard host.nb_rt_open_form(op, "", "{}") > 0 else { return -1 }
+  }
   guard host.nb_rt_create_text(scope, node, 8, 0, "Select a task", 24) > 0 else {
     return -1
   }
@@ -441,4 +444,135 @@ test "a lost reply alone makes the controller tick request a frame" {
   assert_true(rig.ctl_turn())
   assert_true(rig.port.status(rig.form).frozen_intent >= 0)
   assert_false(rig.ctl_turn())
+}
+
+///|
+test "search matches trimmed title or ID with the selected status filter" {
+  let first = task_fixture()
+  let second = { ..second_fixture(), status: "blocked", }
+  let rig = Rig::new([first, second])
+  let search = rig.ctl.forms.search_form
+  rig.port.write_field(search, "/query", "  SECOND  ")
+  rig.tick()
+  assert_eq(rig.ctl.filtered_rows(), [second])
+  rig.ctl.on_shell_action("filter_open")
+  assert_eq(rig.ctl.filtered_rows(), [])
+  rig.ctl.on_shell_action("filter_blocked")
+  assert_eq(rig.ctl.filtered_rows(), [second])
+  rig.port.write_field(search, "/query", first.id.to_upper())
+  rig.tick()
+  assert_eq(rig.ctl.filtered_rows(), [])
+  rig.ctl.on_shell_action("filter_all")
+  assert_eq(rig.ctl.filtered_rows(), [first])
+  assert_eq(rig.ctl.feed().rows(), [first, second])
+  assert_eq(rig.list_wire.requests.length(), 1)
+}
+
+///|
+test "delete requires confirmation and uses the selected task's revision" {
+  let row = task_fixture()
+  let rig = Rig::new([row])
+  rig.ctl.on_selected(row.id)
+  rig.ctl.on_shell_action("confirm_delete")
+  rig.ctl.on_shell_action("ask_delete")
+  rig.tick()
+  assert_eq(rig.ctl.shell.confirming, Some(row.id))
+  assert_eq(rig.bridge_wire.requests.length(), 0)
+  rig.ctl.on_shell_action("cancel_delete")
+  rig.ctl.on_shell_action("confirm_delete")
+  rig.tick()
+  assert_eq(rig.bridge_wire.requests.length(), 0)
+  rig.ctl.on_shell_action("ask_delete")
+  rig.ctl.on_shell_action("confirm_delete")
+  rig.tick()
+  let request = rig.bridge_wire.requests[0].1
+  assert_true(request.verb is Delete)
+  assert_eq(
+    request.path,
+    "/tasks/" + row.id + "?expected_revision=" + row.revision.to_string(),
+  )
+  assert_true(request.body is None)
+  rig.bridge_wire.reply(
+    @transport.FakeReply::ok({
+      "deleted_id": row.id,
+      "final_revision": row.revision,
+    }),
+  )
+  rig.tick()
+  assert_eq(rig.ctl.selected(), "")
+  assert_true(rig.ctl.shell.status.has_prefix("Deleted " + row.id))
+}
+
+///|
+test "create submits the five fields and preserves a dirty edit on a receipt" {
+  let row = task_fixture()
+  let rig = Rig::new([row])
+  rig.ctl.on_selected(row.id)
+  rig.port.write_field(rig.form, "/title", "Unsaved edit")
+  rig.ctl.on_shell_action("new_task")
+  let create = rig.ctl.operation_form(CREATE_OP)
+  assert_eq(rig.port.read_field(create, "/priority"), "3")
+  rig.port.write_field(create, "/title", "Created task")
+  rig.port.write_field(create, "/status", "blocked")
+  rig.port.write_field(create, "/priority", "2")
+  rig.port.write_field(create, "/needs_review", "true")
+  set_audit_note(rig.port, create, rig.ctl.host().driver(), "create-audit-test")
+  rig.ctl.on_shell_action("submit_create")
+  assert_eq(rig.port.submit_form(rig.form), @runtime_abi.OK)
+  rig.tick()
+  assert_eq(rig.bridge_wire.requests.length(), 1)
+  let request = rig.bridge_wire.requests[0].1
+  assert_true(request.verb is Post)
+  assert_eq(request.path, "/tasks")
+  assert_eq(
+    request.body,
+    Some(
+      Json::object({
+        "title": "Created task",
+        "status": "blocked",
+        "priority": 2,
+        "needs_review": true,
+        "audit_note": "create-audit-test",
+      }),
+    ),
+  )
+  let created = { ..row, id: "tsk_created", title: "Created task", }
+  rig.bridge_wire.reply(
+    @transport.FakeReply::ok(task_json(created), status=201),
+  )
+  rig.tick()
+  assert_eq(rig.ctl.selected(), row.id)
+  assert_eq(rig.port.read_field(rig.form, "/title"), "Unsaved edit")
+  assert_true(rig.port.status(rig.form).dirty)
+  assert_eq(rig.port.read_field(create, "/title"), "")
+  assert_false(rig.port.status(create).secret_has_value)
+  assert_true(rig.ctl.shell.status.has_prefix("Created " + created.id))
+}
+
+///|
+test "copy sends the quoted STDIO command and reports its result" {
+  let rig = Rig::new([task_fixture()])
+  let copied = Ref("")
+  let copy = (command : String, done : (Bool) -> Unit) => {
+    copied.val = command
+    done(true)
+  }
+  rig.ctl.configure_mcp("/a path/taskdesk", "", copy)
+  rig.ctl.on_shell_action("copy_mcp")
+  assert_eq(copied.val, "")
+  rig.ctl.configure_mcp("/a path/taskdesk", "/data/it's.db", copy)
+  rig.ctl.on_shell_action("copy_mcp")
+  assert_eq(
+    copied.val,
+    "'/a path/taskdesk' --stdio --db '/data/it'\\''s.db' --subject agent-stdio",
+  )
+  assert_eq(rig.ctl.shell.status, "Copied to the clipboard: " + copied.val)
+  rig.ctl.configure_mcp("/a path/taskdesk", "/data/it's.db", (_, done) => {
+    done(false)
+  })
+  rig.ctl.on_shell_action("copy_mcp")
+  assert_eq(
+    rig.ctl.shell.status,
+    "Could not reach the clipboard; the command is " + copied.val,
+  )
 }

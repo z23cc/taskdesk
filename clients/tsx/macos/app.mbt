@@ -142,6 +142,9 @@ fn App::new(
     forms,
     @shared.TaskListFeed::new(credentials~),
   )
+  ctl.configure_mcp(args.server_bin, args.db, (command, done) => {
+    done(@mac.clipboard_set_text(command))
+  })
   let qjs = @quickjs.QuickJsBundle::from_file(host, args.bundle)
   let bundle = ObservedBundle::new(qjs)
   bundle.ctl = Some(ctl)

@@ -4,7 +4,7 @@
 #   bash clients/tsx/build_tsx.sh           # regenerate dist/ and the host digest
 #   bash clients/tsx/build_tsx.sh --check   # fail if any generated file drifted
 #
-# Pipeline: append the TSX-only form to the service Contract IR, reserialize,
+# Pipeline: append the TSX-only forms to the service Contract IR, reserialize,
 # and hash the resulting bytes with SHA-256. This differs from hashing the
 # raw output of spec/cmd/contract_ir. Then run
 # Stage 1 `bun check --no-script -p` on the unchanged project -> Stage 2
@@ -42,11 +42,13 @@ trap 'rm -rf "${work}"' EXIT
 (cd "${TASKDESK_ROOT}" && moon run --target native spec/cmd/contract_ir) > "${work}/service.ir.json"
 bun -e '
   const ir = await Bun.file(process.argv[1]).json();
-  if (ir.operations.some(op => op.name === "command_palette")) throw new Error("command_palette must be local");
-  ir.operations.push({
-    name: "command_palette",
-    input_schema: { type: "object", properties: { query: { type: "string" } } },
-  });
+  for (const name of ["command_palette", "task_search"]) {
+    if (ir.operations.some(op => op.name === name)) throw new Error(name + " must be local");
+    ir.operations.push({
+      name,
+      input_schema: { type: "object", properties: { query: { type: "string" } } },
+    });
+  }
   process.stdout.write(JSON.stringify(ir));
 ' "${work}/service.ir.json" > "${work}/contract.ir.json"
 sha="$(shasum -a 256 "${work}/contract.ir.json" | cut -d' ' -f1)"
@@ -76,7 +78,7 @@ pub const CONTRACT_VERSION : String = "${version}"
 
 ///|
 /// SHA-256 of the reserialized service Contract IR with the local palette
-/// form appended. It differs from the hash of the raw spec/cmd/contract_ir output.
+/// and search forms appended. It differs from the hash of the raw spec/cmd/contract_ir output.
 pub const CONTRACT_SHA256 : String = "${sha}"
 EOF
 

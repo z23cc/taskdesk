@@ -109,10 +109,6 @@ let pending_selection : Ref[String?] = Ref(None)
 let pending_stress : Ref[Bool?] = Ref(None)
 
 ///|
-/// Every key script selected, for acceptance checks.
-let last_selected : Ref[String] = Ref("")
-
-///|
 /// Gives the slice its origin (for absolute request URLs) and the page's
 /// idempotency key prefix. Returns `0`, or `-1` if called twice.
 #export_name("td_init")
@@ -148,7 +144,7 @@ pub fn td_busy() -> Int32 {
       l.has_completed() ||
       // A write the bridge holds back (a replay after `retry_after`) is not
       // on the wire yet, and the bridge exposes no due time to wait for.
-      (forms_in_flight() && b.request_count() == 0)
+      (ctl.writes_in_flight() && b.request_count() == 0)
     None => false
   }
   (busy || ctl.needs_immediate_tick(clock.val)).to_int()
@@ -160,12 +156,6 @@ pub fn td_busy() -> Int32 {
 #export_name("td_next_wakeup_ms")
 pub fn td_next_wakeup_ms() -> Int32 {
   ctl.next_retry_in_ms(clock.val)
-}
-
-///|
-fn forms_in_flight() -> Bool {
-  let form = ctl.edit_form()
-  form > 0 && @runtime_abi.FormPort::status(forms, form).in_flight
 }
 
 ///|
@@ -195,13 +185,25 @@ pub fn td_state() -> String {
 ///|
 #export_name("td_selected_key")
 pub fn td_selected_key() -> String {
-  last_selected.val
+  ctl.selected()
 }
 
 ///|
-#export_name("td_reset_palette")
-pub fn td_reset_palette() -> Unit {
-  forms.reset_palette_query()
+#export_name("td_action")
+pub fn td_action(action : String, payload : String) -> Unit {
+  match action {
+    "select_task" => pending_selection.val = Some(payload)
+    "open_palette" => forms.reset_palette_query()
+    _ => ctl.on_shell_action(action)
+  }
+}
+
+///|
+#export_name("td_configure_mcp")
+pub fn td_configure_mcp(server : String, db : String) -> Unit {
+  ctl.configure_mcp(server, db, (text, complete) => {
+    driver.copy_text(text, complete)
+  })
 }
 
 ///|
@@ -235,6 +237,18 @@ pub fn nb_tsx_mount(templates : String, primary_mod : Int32) -> Int32 {
 #export_name("nb_tsx_sync_input")
 pub fn nb_tsx_sync_input() -> Int32 {
   driver.sync_input()
+}
+
+///|
+#export_name("nb_tsx_dispatch_activation")
+pub fn nb_tsx_dispatch_activation() -> Int32 {
+  driver.host().dispatch_activation("copy_mcp")
+}
+
+///|
+#export_name("nb_tsx_finish_copy")
+pub fn nb_tsx_finish_copy(id : Int32, code : Int32, generation : Int32) -> Unit {
+  driver.finish_copy(id, code, generation)
 }
 
 ///|
@@ -581,12 +595,7 @@ pub fn nb_rt_vlist_set_rows_json(list : Int32, rows_json : String) -> Int32 {
 ///|
 #export_name("nb_rt_vlist_set_selected")
 pub fn nb_rt_vlist_set_selected(list : Int32, row_key : String) -> Int32 {
-  let rc = driver.nb_rt_vlist_set_selected(list, row_key)
-  if rc == 0 && list == ctl.list_handle() {
-    last_selected.val = row_key
-    pending_selection.val = Some(row_key)
-  }
-  rc
+  driver.nb_rt_vlist_set_selected(list, row_key)
 }
 
 ///|

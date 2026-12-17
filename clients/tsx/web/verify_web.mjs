@@ -213,7 +213,8 @@ export async function verifyWeb(tmp, h, browser) {
     const web = harness.spawn(
       "serve_web",
       process.execPath,
-      [join(h.TSX, "serve_web.mjs"), "--upstream", `127.0.0.1:${env.proxy.port}`, "--listen", "0", "--wasm", h.WEB_WASM],
+      [join(h.TSX, "serve_web.mjs"), "--upstream", `127.0.0.1:${env.proxy.port}`,
+        "--listen", "0", "--wasm", h.WEB_WASM, "--server-bin", h.SERVER_BIN, "--db", env.db],
       {
         env: { ...process.env, TASKDESK_TOKEN: h.TOKEN },
         stdio: ["ignore", "pipe", "inherit"],
@@ -658,6 +659,10 @@ async function scenarios(page, url, env, tmp, h, browser) {
   };
   console.log(`[${browser}] B3_S4_REPLAYED ${JSON.stringify(seen.B3_S4_REPLAYED)}`);
 
+  const createdAudit = `audit-create-${nonce}`;
+  seen.B3_DT1 = await verifyListShell(page, { wait, press, click, typeKeys, axSet, state, createdAudit, nonce });
+  console.log(`[${browser}] B3_DT1 ${JSON.stringify(seen.B3_DT1)}`);
+
   // (5) The 16 ms / 32 MiB limits belong to QuickJS (macOS). The browser's
   // half: 1,000 instances of the same module and bundle, each mounted,
   // stepped and disposed, leave no live handle or scene node behind.
@@ -672,12 +677,67 @@ async function scenarios(page, url, env, tmp, h, browser) {
   }
 
   // Leaks: nowhere in the page, nowhere on disk.
-  for (const secret of [conflictSecret, dropSecret]) await hidden(secret);
-  h.assertNoPlaintext(env.db, [conflictSecret, dropSecret]);
+  for (const secret of [conflictSecret, dropSecret, createdAudit]) await hidden(secret);
+  h.assertNoPlaintext(env.db, [conflictSecret, dropSecret, createdAudit]);
   const afterFacts = h.lostWriteFacts(env.db, dropTask);
   const report = h.summarize(browser, seen, mcp, lost, afterFacts, env);
   if (mcp[0].seenMs >= BUDGET_MS) throw new Error(`web S2: SSE took ${mcp[0].seenMs} ms`);
   return report;
+}
+
+async function verifyListShell(page, { wait, press, click, typeKeys, axSet, state, createdAudit, nonce }) {
+  const { ev } = page;
+  const title = `DT1 Created ${nonce}`;
+  await press("+ New Task");
+  await axSet('__b3.fieldAfter("Title (3–120 characters)")', title);
+  await axSet('__b3.fieldAfter("Initial status")', "blocked");
+  await axSet('__b3.fieldAfter("Priority (1 highest, 5 lowest)")', "2");
+  await click('__b3.fieldAfter("Audit note (write-only)")');
+  await typeKeys(createdAudit);
+  await press("Create Task (POST)");
+  const created = await wait("the created task and its selection", `(() => {
+    const s = __taskdesk.state();
+    return !s.creating && s.rows.find(r => r.title === ${JSON.stringify(title)} &&
+      r.status === "blocked" && r.id === s.selected);
+  })()`);
+  await axSet('__b3.fieldAfter("Search title or ID")', created.id.toUpperCase());
+  const options = n => `__b3.options().length === ${n}`;
+  await wait("search by ID", options(1));
+  await press("Open");
+  await wait("search combined with Open", options(0));
+  await press("Blocked");
+  await wait("search combined with Blocked", options(1));
+
+  const pixel = `(() => {
+    const canvas = document.querySelector("#surface");
+    return JSON.stringify([...canvas.getContext("2d").getImageData(canvas.width - 20, 10, 1, 1).data]);
+  })()`;
+  const light = await ev(pixel);
+  await press("Dark");
+  await wait("the dark palette on the surface", `__taskdesk.state().dark && ${pixel} !== ${JSON.stringify(light)}`);
+  await press("Light");
+  await wait("the light palette restored", `!__taskdesk.state().dark && ${pixel} === ${JSON.stringify(light)}`);
+  const height = (await state()).list_height;
+  await ev(`(() => {
+    const canvas = document.querySelector("#surface");
+    canvas.style.height = (canvas.getBoundingClientRect().height - 80) + "px";
+  })()`);
+  await wait("shorter list after viewport resize", `__taskdesk.state().list_height < ${height}`);
+
+  await press("Delete Task");
+  if ((await state()).confirming_delete !== created.id) throw new Error("delete did not ask for confirmation");
+  await press("Cancel");
+  if (!(await state()).rows.some(row => row.id === created.id)) throw new Error("cancel removed the task");
+  await press("Delete Task");
+  await press("Confirm Delete");
+  await wait("the deleted task to leave the list", `(() => {
+    const s = __taskdesk.state();
+    return !s.selected && !s.rows.some(row => row.id === ${JSON.stringify(created.id)});
+  })()`);
+  const loads = (await state()).loads;
+  await press("Refresh");
+  await wait("manual refresh", `__taskdesk.state().loads > ${loads}`);
+  return { task: created.id, search_filter_theme_delete_resize_refresh: true };
 }
 
 async function verifyFocusKeymap(page, { wait, click, select, axSet, frames, status, nonce }) {

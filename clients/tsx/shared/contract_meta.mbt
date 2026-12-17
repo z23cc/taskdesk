@@ -6,5 +6,5 @@ pub const CONTRACT_VERSION : String = "TaskDesk@0.1.0"
 
 ///|
 /// SHA-256 of the reserialized service Contract IR with the local palette
-/// form appended. It differs from the hash of the raw spec/cmd/contract_ir output.
-pub const CONTRACT_SHA256 : String = "936ca2974a77eeb7aac404ff6f914528f7fa5cf24fb54f3264cc4a902945f060"
+/// and search forms appended. It differs from the hash of the raw spec/cmd/contract_ir output.
+pub const CONTRACT_SHA256 : String = "e120eb5f97b6f0c3c983e2d2573e7c3b37aad381e773c4f88164d9566bd28211"

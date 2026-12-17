@@ -369,7 +369,7 @@ async function verifyMac(tmp) {
     assert(code === 0, `the macOS host exited with ${code}`);
     const output = child.out + child.err;
     const nonce = seen.B3_READY.nonce;
-    const markers = [`audit-conflict-${nonce}`, `audit-drop-${nonce}`];
+    const markers = [`audit-conflict-${nonce}`, `audit-drop-${nonce}`, `audit-create-${nonce}`];
     for (const marker of markers) assert(!output.includes(marker), `the macOS host printed ${marker}`);
     assertNoPlaintext(env.db, markers);
     const after = lostWriteFacts(env.db, seen.B3_S4_REPLAYED.task);
@@ -479,6 +479,9 @@ function summarize(platform, seen, mcp, lost, after, env) {
     `${platform} S6: ${JSON.stringify(s6)}`,
   );
   lines.push(`${platform} S6: ${JSON.stringify(s6)}`);
+  assert(seen.B3_DT1?.search_filter_theme_delete_resize_refresh && seen.B3_DT1.task,
+    `${platform} DT1: ${JSON.stringify(seen.B3_DT1)}`);
+  lines.push(`${platform} DT1: created and deleted ${seen.B3_DT1.task}, search and status filter, light/dark, resize, refresh`);
   return lines;
 }
 
@@ -493,7 +496,7 @@ async function main() {
     if (only !== "web") report.push(...(await verifyMac(tmp)));
     if (only !== "mac") {
       const { verifyWeb } = await import("./web/verify_web.mjs");
-      const harness = { stack, teardown, restartBehindProxy, lostWriteFacts, assertNoPlaintext, summarize, TSX, TOKEN, WEB_WASM };
+      const harness = { stack, teardown, restartBehindProxy, lostWriteFacts, assertNoPlaintext, summarize, TSX, TOKEN, WEB_WASM, SERVER_BIN };
       for (const engine of browser === "all" ? ["chrome", "webkit"] : [browser]) {
         report.push(...(await verifyWeb(tmp, harness, engine)));
       }

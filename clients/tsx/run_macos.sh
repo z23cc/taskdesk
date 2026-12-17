@@ -141,6 +141,7 @@ fi
 
 echo "== TaskDesk on ${BASE_URL} (database ${DB_PATH}) =="
 echo "   STDIO MCP: '${SERVER_BIN}' --stdio --db '${DB_PATH}' --subject agent-stdio"
-"${APP_BIN}" --url "${BASE_URL}" --token "${TOKEN}" --bundle "${APP_BUNDLE_JS}" &
+"${APP_BIN}" --url "${BASE_URL}" --token "${TOKEN}" --bundle "${APP_BUNDLE_JS}" \
+  --server-bin "${SERVER_BIN}" --db "${DB_PATH}" &
 APP_PID=$!
 wait "${APP_PID}"

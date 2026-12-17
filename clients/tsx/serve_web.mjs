@@ -2,7 +2,8 @@
 // Zero-dependency, same-origin dev server for the TaskDesk TSX Web client.
 //
 //   TASKDESK_TOKEN=human-alice node clients/tsx/serve_web.mjs \
-//     --upstream 127.0.0.1:8787 [--listen 0] [--wasm <web.wasm>]
+//     --upstream 127.0.0.1:8787 [--listen 0] [--wasm <web.wasm>] \
+//     [--server-bin <taskdesk-server> --db <tasks.sqlite>]
 //
 // It serves web/index.html, web/app.mjs, dist/, the Wasm module and the
 // NativeBit browser modules, and reverse-proxies exactly the TaskDesk API
@@ -72,6 +73,8 @@ export function parseArgs(argv) {
     } else if (flag === "--upstream") options.upstream = value;
     else if (flag === "--wasm") options.wasm = resolve(value);
     else if (flag === "--nativebit") options.nativebit = resolve(value);
+    else if (flag === "--server-bin" && value) options.serverBin = resolve(value);
+    else if (flag === "--db" && value) options.db = resolve(value);
     else throw new Error(`unknown flag ${flag}`);
   }
   const match = /^(127\.0\.0\.1|localhost|\[::1\]):(\d{1,5})$/.exec(options.upstream ?? "");
@@ -242,7 +245,8 @@ export async function startServer(options) {
     if (route.kind === "api") return proxy(req, res, route, options);
     if (route.kind === "config") {
       res.writeHead(200, { ...PRIVATE_HEADERS, "content-type": TYPES[".json"] });
-      res.end(JSON.stringify({ token: options.token }));
+      const mcp = options.serverBin && options.db ? { server: options.serverBin, db: options.db } : undefined;
+      res.end(JSON.stringify({ token: options.token, mcp }));
       return;
     }
     const file = staticFile(route.path, options);

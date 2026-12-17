@@ -1361,6 +1361,71 @@ fn offline_forms() -> @shared.TaskForms {
 }
 
 ///|
+fn Rig::scenario_list_shell(self : Rig) -> Unit raise {
+  let ctl = self.app.ctl
+  let title = "DT1 Created " + self.nonce
+  self.press("+ New Task")
+  self.set_value(self.field_after("Title (3–120 characters)"), title)
+  self.set_value(self.field_after("Initial status"), "blocked")
+  self.set_value(self.field_after("Priority (1 highest, 5 lowest)"), "2")
+  self.set_value(
+    self.field_after("Audit note (write-only)"),
+    "audit-create-" + self.nonce,
+  )
+  self.press("Create Task (POST)")
+  self.wait("created task receipt and refresh", 10_000UL, () => {
+    ctl
+    .feed()
+    .rows()
+    .iter()
+    .any(row => row.title == title && row.id == ctl.selected())
+  })
+  let created = self.row(title)
+  assert_eq(created.status, "blocked")
+  assert_eq(created.priority, 2)
+  self.set_value(self.field_after("Search title or ID"), created.id.to_upper())
+  self.wait("search by ID in the list", 10_000UL, () => {
+    self.list_node().vl_total_rows == 1
+  })
+  self.press("Open")
+  self.wait("search combined with Open", 10_000UL, () => {
+    self.list_node().vl_total_rows == 0
+  })
+  self.press("Blocked")
+  self.wait("search combined with Blocked", 10_000UL, () => {
+    self.list_node().vl_total_rows == 1
+  })
+  let scene = ctl.host().driver().scene()
+  let search_label = self.find_text("Search title or ID").unwrap().id
+  let original = scene.text_of(search_label).unwrap().1.color
+  self.press("Dark")
+  assert_true(scene.text_of(search_label).unwrap().1.color != original)
+  self.press("Light")
+  assert_eq(scene.text_of(search_label).unwrap().1.color, original)
+  let before = self.list_node().presented_rect.h
+  self.send([Signal(1U, 0UL, ViewportChanged(1120, 640, 1.0))])
+  self.wait("shorter list after window resize", 10_000UL, () => {
+    self.list_node().presented_rect.h < before
+  })
+  self.press("Delete Task")
+  assert_true(ctl.feed().find(created.id) is Some(_))
+  self.press("Cancel")
+  assert_true(ctl.feed().find(created.id) is Some(_))
+  self.press("Delete Task")
+  self.press("Confirm Delete")
+  self.wait("the deleted task to leave the list", 10_000UL, () => {
+    ctl.feed().find(created.id) is None && ctl.selected() == ""
+  })
+  let loads = ctl.feed().loads()
+  self.press("Refresh")
+  self.wait("manual refresh", 10_000UL, () => ctl.feed().loads() > loads)
+  say("B3_DT1", {
+    "task": created.id,
+    "search_filter_theme_delete_resize_refresh": true,
+  })
+}
+
+///|
 fn run_verify(args : Args) -> Bool raise {
   let win : RecorderWindow = {
     discards: 0,
@@ -1410,6 +1475,7 @@ fn run_verify(args : Args) -> Bool raise {
   rig.scenario_focus_keymap()
   rig.scenario_review()
   rig.scenario_replay()
+  rig.scenario_list_shell()
   rig.scenario_sandbox()
   say("B3_PASS", {
     "accepted_frames": Json::number(rig.mac.stat(0).to_double()),
