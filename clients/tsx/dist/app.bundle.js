@@ -87,7 +87,7 @@ function openForm(operation, baseRevision, seed) {
 }
 var conflictCodes = { reload: 1, rebase_keep: 2, cancel: 3 };
 var frozenCodes = { replay_same_key: 1, reconcile_read: 2, mark_reconciled: 3, abandon: 4 };
-var widgetCodes = { text: 1, enum: 2, stepper: 3, checkbox: 4 };
+var widgetCodes = { text: 1, enum: 2, stepper: 3, checkbox: 4, multiline: 5 };
 function actionContext() {
   if (phase !== "action")
     throw new HostFailure(-2);
@@ -309,9 +309,12 @@ function mountTree(child, root, parent, tables) {
         valueBinding(scope, props.selected, (key) => check(host.nb_rt_vlist_set_selected(list, key)));
       return;
     }
-    case "Field":
-      handle(host.nb_rt_bind_field(root, parent, fieldForm(scope, props).handle, props.pointer, widgetCodes[props.widget ?? "text"]));
+    case "Field": {
+      const field = handle(host.nb_rt_bind_field(root, parent, fieldForm(scope, props).handle, props.pointer, widgetCodes[props.widget ?? "text"]));
+      if (props.styleId !== undefined)
+        check(host.nb_rt_set_style(field, props.styleId));
       return;
+    }
     case "SecretField":
       handle(host.nb_rt_bind_secret_field(root, parent, fieldForm(scope, props).handle, props.pointer));
       return;
@@ -335,7 +338,7 @@ function mountTree(child, root, parent, tables) {
       for (const nested of children)
         mountTree(nested, root, node, tables);
       const on = (flag) => flag !== undefined && read(flag);
-      valueBinding(scope, () => (on(props.trap) ? 1 : 0) | (on(props.restoreFocus) ? 2 : 0) | (on(props.autoFocus) ? 4 : 0), (flags) => check(host.nb_rt_bind_focus_scope(root, node, flags)));
+      valueBinding(scope, () => (on(props.trap) ? 1 : 0) | (on(props.restoreFocus) ? 2 : 0) | (on(props.autoFocus) ? 4 : 0) | (props.roving === "horizontal" ? 8 : 0), (flags) => check(host.nb_rt_bind_focus_scope(root, node, flags)));
       return;
     }
     case "Text":
