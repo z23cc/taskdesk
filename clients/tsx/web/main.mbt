@@ -232,6 +232,12 @@ pub fn nb_tsx_mount(templates : String, primary_mod : Int32) -> Int32 {
 }
 
 ///|
+#export_name("nb_tsx_sync_input")
+pub fn nb_tsx_sync_input() -> Int32 {
+  driver.sync_input()
+}
+
+///|
 /// A frame, then the slice's own tick: the order matters, since the tick's
 /// form sync wipes secret buffers the backend does not hold yet, and the
 /// frame is what forwards a pending secret edit to the backend.
