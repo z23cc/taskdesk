@@ -9,7 +9,8 @@
 #   4. Each --test command under `bash -eo pipefail -c`.
 #
 # Without --module, spec and server are checked, plus tsx on macOS when ../nativebit exists; step 1
-# also formats tsx and desktop whenever their moon.work members exist. Sibling checkouts a
+# also formats tsx and desktop whenever their moon.work members exist, and prints a NOTICE for
+# each one it skips. Sibling checkouts a
 # workspace points at are compared before and after, so a sibling is never written. Runs under
 # /bin/bash 3.2.
 
@@ -48,12 +49,13 @@ project_of() {
   esac
 }
 
-# True when every member of the project's moon.work exists; moon fmt fails otherwise.
+# True when every member of the project's moon.work exists; moon fmt fails otherwise. Prints the
+# first missing member.
 workspace_ready() {
   local work="$ROOT/$1/moon.work" member
   [[ -f "$work" ]] || return 0
   for member in $(sed -n 's/^[[:space:]]*"\([^"]*\)".*/\1/p' "$work"); do
-    [[ -d "$ROOT/$1/$member" ]] || return 1
+    [[ -d "$ROOT/$1/$member" ]] || { echo "$member"; return 1; }
   done
 }
 
@@ -64,8 +66,10 @@ if [[ ${#MODULES[@]} -eq 0 ]]; then
   fi
   FMT_MODULES=(spec server)
   for module in tsx desktop; do
-    if workspace_ready "$(project_of "$module")"; then
+    if missing="$(workspace_ready "$(project_of "$module")")"; then
       FMT_MODULES+=("$module")
+    else
+      echo "NOTICE: moon fmt skips $module: its moon.work member $missing is not checked out"
     fi
   done
 else
