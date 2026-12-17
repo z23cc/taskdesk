@@ -330,19 +330,40 @@ async function scenarios(page, url, env, tmp, h, browser) {
       !(await env.proxy.state()).list_held) {
     throw new Error(`web C0: list read on the wire ${JSON.stringify(held)}`);
   }
+  // Arm the observation before releasing the reply. The AX label is published
+  // with the accepted frame, after the failure status reaches the footer.
+  // Starting in the page avoids a CDP round trip consuming the retry window.
+  await ev(`(() => {
+    const duration = 100;
+    globalThis.__b3Backoff = new Promise(resolve => {
+      const observer = new MutationObserver(() => {
+        if (!__b3.byLabel("Read tasks_list failed")) return;
+        observer.disconnect();
+        clearTimeout(timeout);
+        const { wasm } = __taskdesk;
+        wasm.td_now(performance.now());
+        const due = wasm.td_next_wakeup_ms();
+        const before = __taskdesk.rafCount;
+        setTimeout(() => resolve({
+          due, raf_delta: __taskdesk.rafCount - before,
+          pending: wasm.td_l_request_count(), loads: __taskdesk.state().loads,
+        }), duration);
+      });
+      const timeout = setTimeout(() => {
+        observer.disconnect();
+        resolve({ error: "failure footer never reached the AX mirror" });
+      }, 15_000);
+      observer.observe(document.querySelector("#mirror"), {
+        childList: true, subtree: true, attributes: true, attributeFilter: ["aria-label"],
+      });
+    });
+    return true;
+  })()`);
   if ((await env.proxy.admin("POST", "/__fail_list")).status !== 200) {
     throw new Error("web C0: could not release the held list request");
   }
-  await wait("the retry backoff after HTTP 503", `__taskdesk.wasm.td_next_wakeup_ms() > 0`);
-  await frames(2);
-  const backoff = await ev(`(async () => {
-    const before = __taskdesk.rafCount;
-    const due = __taskdesk.wasm.td_next_wakeup_ms();
-    await new Promise(resolve => setTimeout(resolve, 100));
-    return { due, raf_delta: __taskdesk.rafCount - before,
-      pending: __taskdesk.wasm.td_l_request_count(), loads: __taskdesk.state().loads };
-  })()`);
-  if (backoff.due <= 0 || backoff.raf_delta !== 0 || backoff.pending !== 0 || backoff.loads !== 0) {
+  const backoff = await ev("globalThis.__b3Backoff");
+  if (backoff.error || backoff.due <= 100 || backoff.raf_delta !== 0 || backoff.pending !== 0 || backoff.loads !== 0) {
     throw new Error(`web C0: list retry backoff ${JSON.stringify(backoff)}`);
   }
   await wait("the live list after the timer retry", `(() => { const s = __taskdesk.state(); return s.link === "live" && s.rows.length >= 6 && __b3.options().length === s.rows.length; })()`);
