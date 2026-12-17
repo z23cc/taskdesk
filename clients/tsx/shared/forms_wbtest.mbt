@@ -85,6 +85,24 @@ fn form_fixture(
 }
 
 ///|
+test "the command input stays local and is released when its form closes" {
+  let (forms, edit, _) = form_fixture()
+  let port : &@runtime_abi.FormPort = forms
+  let palette = port.open_form(PALETTE_OP, "", Json::object({}))
+  assert_true(palette > 0 && palette != edit)
+  port.write_field(palette, PALETTE_QUERY, "任务")
+  assert_eq(port.read_field(palette, PALETTE_QUERY), "任务")
+  assert_eq(port.read_field(edit, "/title"), "任务 initial")
+  assert_eq(forms.persistable_snapshot(palette), None)
+  assert_eq(port.submit_form(palette), @runtime_abi.ERR_INVALID_ARG)
+  let transport = ScriptedTransport::new()
+  forms.pump(transport)
+  assert_true(transport.requests.is_empty())
+  assert_eq(port.close_form(palette), @runtime_abi.OK)
+  assert_eq(port.read_field(palette, PALETTE_QUERY), "")
+}
+
+///|
 fn set_audit_note(
   port : &@runtime_abi.FormPort,
   form : Int32,

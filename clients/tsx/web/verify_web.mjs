@@ -126,6 +126,12 @@ async function withChrome(tsx, exercise) {
         }
       },
       wheel: (x, y) => call("Input.dispatchMouseEvent", { type: "mouseWheel", x, y, deltaX: 0, deltaY: 120 }),
+      async key(key, code, virtualKey, modifier) {
+        const modifiers = { Shift: 8, Control: 2, Meta: 4 }[modifier] ?? 0;
+        for (const type of ["rawKeyDown", "keyUp"]) {
+          await call("Input.dispatchKeyEvent", { type, key, code, windowsVirtualKeyCode: virtualKey, modifiers });
+        }
+      },
       async type(text) {
         for (const ch of text) {
           const code = /[a-z]/i.test(ch) ? "Key" + ch.toUpperCase() : /[0-9]/.test(ch) ? "Digit" + ch : ch === "-" ? "Minus" : "";
@@ -172,6 +178,10 @@ async function withWebKit(harness, exercise) {
       await bounded("mouse.wheel", () => page.mouse.wheel(0, 120));
     },
     type: (text) => bounded("keyboard.type", () => page.keyboard.type(text)),
+    key: (key, _code, _virtualKey, modifier) => bounded(
+      "keyboard.press",
+      () => page.keyboard.press((modifier ? modifier + "+" : "") + key),
+    ),
     mark: (text) => composition(["compositionstart", "compositionupdate"], text),
     commit: (text) => composition(["compositionend"], text),
   });
@@ -543,6 +553,9 @@ async function scenarios(page, url, env, tmp, h, browser) {
   seen.B3_409_RELOAD = { task: imeTask, title: await field("/title"), base_revision: await field("/expected_revision") };
   console.log(`[${browser}] B3_409_RELOAD ${JSON.stringify(seen.B3_409_RELOAD)}`);
 
+  seen.B3_S6 = await verifyFocusKeymap(page, { wait, click, select, axSet, frames, status, nonce });
+  console.log(`[${browser}] B3_S6 ${JSON.stringify(seen.B3_S6)}`);
+
   // (3) Cross-field 422: the check box, and only it, is aria-invalid.
   const reviewTask = await select("B3 Review target");
   await wait("the review target's needs_review=true", `__taskdesk.wasm.td_field("/needs_review") === "true"`, 5_000);
@@ -579,7 +592,7 @@ async function scenarios(page, url, env, tmp, h, browser) {
   const hiddenDrop = await hidden(dropSecret);
   // The frozen write pins the form to its task: picking another row is
   // refused, and the pane keeps naming the task a replay would write.
-  const pinnedBefore = await ev(`__taskdesk.dispatches().length`);
+  const pinnedBefore = await ev(`__taskdesk.appJsCalls`);
   const otherRow = (await state()).rows.find((r) => r.id !== dropTask);
   await click(`__b3.option(${JSON.stringify(otherRow.title)})`);
   await frames(4);
@@ -587,10 +600,11 @@ async function scenarios(page, url, env, tmp, h, browser) {
     const s = __taskdesk.state();
     const other = ${JSON.stringify(otherRow.id)};
     const labels = __b3.nodes().map((el) => el.getAttribute("aria-label"));
+    const calls = __taskdesk.appJsCalls - ${pinnedBefore};
     return {
       task: ${JSON.stringify(dropTask)},
       clicked: other,
-      dispatched: __taskdesk.dispatches().slice(${pinnedBefore}),
+      dispatched: calls > 0 ? __taskdesk.dispatches().slice(-calls) : [],
       selected: __taskdesk.wasm.td_selected_key(),
       host_selected: s.selected,
       form_task: s.form.task,
@@ -644,4 +658,120 @@ async function scenarios(page, url, env, tmp, h, browser) {
   const report = h.summarize(browser, seen, mcp, lost, afterFacts, env);
   if (mcp[0].seenMs >= BUDGET_MS) throw new Error(`web S2: SSE took ${mcp[0].seenMs} ms`);
   return report;
+}
+
+async function verifyFocusKeymap(page, { wait, click, select, axSet, frames, status, nonce }) {
+  const { ev } = page;
+  await ev(`(async () => {
+    const { readMirrorTree } = await import("/platform/web/js/nb_aria_mirror.mjs");
+    globalThis.__b3FocusTree = () => readMirrorTree(document.querySelector("#mirror"));
+    return true;
+  })()`);
+  const snapshot = () => ev(`(() => {
+    const tree = __b3FocusTree();
+    return {
+      focused: tree.focused,
+      label: tree.nodes.find(n => n.id === tree.focused)?.label,
+      title: __b3.fieldAfter("Title")?.dataset.nbId,
+      query: __b3.fieldAfter("Command input")?.dataset.nbId,
+      pane: Boolean(__b3.byLabel("Command palette")),
+      text: __b3.fieldAfter("Command input")?.textContent,
+    };
+  })()`);
+  const mod = await ev(`/Mac|iPhone|iPad|iPod/i.test(navigator.userAgentData?.platform || navigator.platform) ? "Meta" : "Control"`);
+  const entries = () => ev("__taskdesk.appJsCalls");
+  const lifecycle = () => ev("__taskdesk.stat(10)");
+  const keys = {
+    k: ["KeyK", 75], s: ["KeyS", 83],
+    F6: ["F6", 117], F7: ["F7", 118], Tab: ["Tab", 9],
+    ArrowUp: ["ArrowUp", 38], ArrowDown: ["ArrowDown", 40],
+    Escape: ["Escape", 27], Enter: ["Enter", 13],
+  };
+  async function key(name, modifier) {
+    await page.key(name, ...keys[name], modifier);
+    await frames(2);
+  }
+  async function hit(action, name, modifier) {
+    const before = await entries();
+    await key(name, modifier);
+    const delta = await entries() - before;
+    const last = await ev("__taskdesk.dispatches().at(-1)?.[0]");
+    if (delta !== 1 || last !== action) {
+      throw new Error(`web S6 ${name}: expected one ${action} dispatch, got ${delta} (${last})`);
+    }
+  }
+  const task = await select("MCP reload source");
+  const titleField = '__b3.fieldAfter("Title")';
+  await click(titleField);
+  const detail = (await snapshot()).title;
+  if (!detail || (await snapshot()).focused !== detail) throw new Error("web S6: expected focused detail field");
+  await hit("focus_list", "F6");
+  if ((await snapshot()).label !== "100k stress") throw new Error("web S6: F6 did not focus the list");
+  await hit("focus_detail", "F6");
+  if ((await snapshot()).focused !== detail) throw new Error("web S6: F6 did not focus the details");
+  const missBefore = await lifecycle();
+  await key("F7");
+  const miss = await lifecycle() - missBefore;
+  if (miss !== 0) throw new Error(`web S6: unmatched F7 entered JS ${miss} times`);
+
+  async function saved(title) {
+    await wait("the keymap save", `(() => {
+      const s = __taskdesk.state();
+      return !s.form.dirty && !s.form.in_flight &&
+        s.rows.some(r => r.id === ${JSON.stringify(task)} && r.title === ${JSON.stringify(title)});
+    })()`);
+  }
+  const keyboardTitle = "B3 shortcut " + nonce;
+  await axSet(titleField, keyboardTitle);
+  await hit("submit_edit", "s", mod);
+  await saved(keyboardTitle);
+  const paletteTitle = "B3 palette " + nonce;
+  await axSet(titleField, paletteTitle);
+  await hit("open_palette", "k", mod);
+  const open = await snapshot();
+  if (!open.pane || !open.query || open.focused !== open.query) {
+    throw new Error(`web S6: expected focused palette input ${JSON.stringify(open)}`);
+  }
+  const trapBefore = await lifecycle();
+  await key("Tab", "Shift");
+  if ((await snapshot()).label !== "Close") throw new Error("web S6: Shift+Tab did not wrap to Close");
+  await key("Tab");
+  await key("s", mod);
+  if ((await snapshot()).focused !== open.query || await lifecycle() !== trapBefore || !(await status()).dirty) {
+    throw new Error("web S6: Tab escaped the palette or the outer Save shortcut fired");
+  }
+  await key("Tab");
+  await hit("next_command", "ArrowDown");
+  if (!await ev('Boolean(__b3.button("Run Focus task list"))')) throw new Error("web S6: Down did not select the next command");
+  await hit("previous_command", "ArrowUp");
+  await key("Tab", "Shift");
+  if ((await snapshot()).focused !== open.query) throw new Error("web S6: Shift+Tab did not return to the input");
+
+  const imeBefore = await lifecycle();
+  const discardBefore = await ev("__taskdesk.stat(2)");
+  await page.mark("ren wu");
+  await wait("palette marked text", `__b3.fieldAfter("Command input")?.textContent === "ren wu"`, 5_000);
+  await key("Enter");
+  const marked = await snapshot();
+  if (marked.text !== "ren wu" || marked.focused !== open.query) {
+    throw new Error(`web S6: Enter interrupted the marked text ${JSON.stringify(marked)}`);
+  }
+  await page.commit("任务");
+  await wait("palette committed text", `__b3.fieldAfter("Command input")?.textContent === "任务"`, 5_000);
+  const ime = await lifecycle() - imeBefore;
+  const discards = await ev("__taskdesk.stat(2)") - discardBefore;
+  if (ime !== 0 || discards !== 0) throw new Error(`web S6 composition: JS entries=${ime}, discard_ime=${discards}`);
+
+  await hit("close_palette", "Escape");
+  const closed = await snapshot();
+  if (closed.pane || closed.focused !== detail) throw new Error(`web S6: Escape did not hide and restore ${JSON.stringify(closed)}`);
+  await hit("open_palette", "k", mod);
+  await hit("run_palette", "Enter");
+  await saved(paletteTitle);
+  if ((await snapshot()).focused !== detail) throw new Error("web S6: running Save Task did not restore focus");
+  return {
+    hit_js_entries: 1, miss_js_entries: miss, ime_js_entries: ime, discard_ime: discards,
+    marked_kept: true, committed_text: "任务", trap: true, restored: true, nbax_version: 5,
+    keyboard_save: true, palette_save: true,
+  };
 }

@@ -751,6 +751,217 @@ fn Rig::scenario_ime(self : Rig) -> String raise {
 }
 
 ///|
+fn Rig::focus_packet(self : Rig) -> @element.DecodedNbax raise {
+  guard self.win.ax_bytes is Some(bytes) &&
+    @element.decode_nbax_v5(bytes) is Ok(packet) else {
+    fail("missing NBAX v5 packet")
+  }
+  packet
+}
+
+///|
+fn focus_id(packet : @element.DecodedNbax) -> UInt64 {
+  if packet.focused_idx < 0 {
+    0UL
+  } else {
+    packet.nodes[packet.focused_idx].packed_id
+  }
+}
+
+///|
+fn Rig::focus_key(
+  self : Rig,
+  vk : UInt32,
+  mods~ : UInt32 = 0U,
+  chars~ : String = "",
+) -> Unit {
+  let selector = match vk {
+    n if n == @engine.vk_return => @engine.sel_insert_newline
+    n if n == @engine.vk_escape => @engine.sel_cancel_operation
+    n if n == @engine.vk_tab && mods == @engine.mod_shift =>
+      @engine.sel_insert_backtab
+    n if n == @engine.vk_tab => @engine.sel_insert_tab
+    _ => 0U
+  }
+  let interps : Array[@engine.KeyInterp] = if selector != 0U {
+    [Selector(selector)]
+  } else {
+    []
+  }
+  self.send([
+    Key(
+      1U,
+      @mac.host_now_ns(),
+      vk,
+      mods,
+      Down,
+      false,
+      false,
+      0U,
+      0UL,
+      chars,
+      interps,
+    ),
+  ])
+  self.step()
+}
+
+///|
+fn Rig::keymap_hit(
+  self : Rig,
+  action : String,
+  vk : UInt32,
+  mods~ : UInt32 = 0U,
+  chars~ : String = "",
+) -> Unit raise {
+  let log = self.app.bundle.log
+  let before = log.length()
+  self.focus_key(vk, mods~, chars~)
+  if log.length() != before + 1 {
+    fail(
+      "keymap \{action}: expected one dispatch, got \{log.length() - before}",
+    )
+  }
+  let actual = log[before]
+  if actual.action != action || actual.entries != 1L || actual.rc != 0 {
+    fail(
+      "keymap \{action}: \{actual.action} entries=\{actual.entries} rc=\{actual.rc}",
+    )
+  }
+}
+
+///|
+fn Rig::scenario_focus_keymap(self : Rig) -> Unit raise {
+  let target = self.row("MCP reload source")
+  self.select(target.id)
+  let title = self.field_after("Title")
+  self.click(title)
+  self.step()
+  let detail = packed(title)
+  let before = self.focus_packet()
+  guard focus_id(before) == detail else { fail("detail field was not focused") }
+  self.keymap_hit("focus_list", @engine.vk_f6)
+  let list = self.focus_packet()
+  guard list.focused_idx >= 0 &&
+    list.nodes[list.focused_idx].label == "100k stress" else {
+    fail("F6 did not focus the task list")
+  }
+  self.keymap_hit("focus_detail", @engine.vk_f6)
+  guard focus_id(self.focus_packet()) == detail else {
+    fail("F6 did not return to task details")
+  }
+  let miss_before = self.app.qjs.js_entries()
+  self.focus_key(@engine.vk_f7)
+  let miss = self.app.qjs.js_entries() - miss_before
+  guard miss == 0L else { fail("unmatched F7 entered JS \{miss} times") }
+
+  let keyboard_title = "B3 shortcut \{self.nonce}"
+  self.set_value(title, keyboard_title)
+  self.keymap_hit("submit_edit", 0U, mods=@engine.mod_meta, chars="s")
+  self.wait("the keyboard save", 10_000UL, () => {
+    self.row_by_id(target.id) is Some(row) &&
+    row.title == keyboard_title &&
+    !self.status().dirty
+  })
+  let palette_title = "B3 palette \{self.nonce}"
+  self.set_value(title, palette_title)
+  self.keymap_hit("open_palette", 0U, mods=@engine.mod_meta, chars="k")
+  let open = self.focus_packet()
+  let query = packed(self.field_after("Command input"))
+  guard open.nodes.iter().any(n => n.label == "Command palette") &&
+    focus_id(open) == query else {
+    fail("opening the command palette did not publish and focus its input")
+  }
+  let trap_before = self.app.qjs.js_entries()
+  self.focus_key(@engine.vk_tab, mods=@engine.mod_shift)
+  let wrap = self.focus_packet()
+  guard wrap.focused_idx >= 0 && wrap.nodes[wrap.focused_idx].label == "Close" else {
+    fail("Shift+Tab from the command input did not wrap to Close")
+  }
+  self.focus_key(@engine.vk_tab)
+  self.focus_key(0U, mods=@engine.mod_meta, chars="s")
+  guard focus_id(self.focus_packet()) == query &&
+    self.app.qjs.js_entries() == trap_before &&
+    self.status().dirty else {
+    fail("Tab escaped the palette or the outer Save shortcut fired")
+  }
+  self.focus_key(@engine.vk_tab)
+  self.keymap_hit("next_command", @engine.vk_down)
+  guard self.find_text("Run Focus task list") is Some(_) else {
+    fail("Down did not select the next command")
+  }
+  self.keymap_hit("previous_command", @engine.vk_up)
+  self.focus_key(@engine.vk_tab, mods=@engine.mod_shift)
+  guard focus_id(self.focus_packet()) == query else {
+    fail("Shift+Tab from the selected command did not return to the input")
+  }
+
+  let ime_before = self.app.qjs.js_entries()
+  let discard_before = self.mac.stat(1) + self.win.discards
+  let session = self.app.host.driver().ime_model().unwrap().session
+  self.send([
+    Key(1U, @mac.host_now_ns(), 0U, 0U, Down, true, false, session, 0UL, "", [
+      SetMarkedText(0, 0, 6, 0, "ren wu", []),
+    ]),
+  ])
+  self.step()
+  self.focus_key(@engine.vk_return)
+  guard self.win.ime_marked_len == 6 &&
+    self.win.ime_text == "ren wu" &&
+    focus_id(self.focus_packet()) == query else {
+    fail("Enter interrupted the marked palette text")
+  }
+  self.send([
+    Key(1U, @mac.host_now_ns(), 0U, 0U, Down, true, false, session, 0UL, "", [
+      InsertText(0, 0, "任务"),
+    ]),
+  ])
+  self.step()
+  let composed = self.focus_packet()
+  let ime = self.app.qjs.js_entries() - ime_before
+  let discards = self.mac.stat(1) + self.win.discards - discard_before
+  guard ime == 0L &&
+    discards == 0 &&
+    focus_id(composed) == query &&
+    self.win.ime_marked_len == 0 &&
+    self.win.ime_text == "任务" else {
+    fail(
+      "palette composition: JS entries=\{ime}, discard_ime=\{discards}, text=\{self.win.ime_text}",
+    )
+  }
+
+  self.keymap_hit("close_palette", @engine.vk_escape)
+  let closed = self.focus_packet()
+  guard !closed.nodes.iter().any(n => n.label == "Command palette") &&
+    focus_id(closed) == detail else {
+    fail("Escape did not hide the palette and return focus to the detail field")
+  }
+  self.keymap_hit("open_palette", 0U, mods=@engine.mod_meta, chars="k")
+  self.keymap_hit("run_palette", @engine.vk_return)
+  self.wait("the palette Save Task command", 10_000UL, () => {
+    self.row_by_id(target.id) is Some(row) &&
+    row.title == palette_title &&
+    !self.status().dirty
+  })
+  guard focus_id(self.focus_packet()) == detail else {
+    fail("running Save Task did not restore focus")
+  }
+  say("B3_S6", {
+    "hit_js_entries": Json::number(1),
+    "miss_js_entries": Json::number(miss.to_double()),
+    "ime_js_entries": Json::number(ime.to_double()),
+    "discard_ime": Json::number(discards.to_double()),
+    "marked_kept": Json::boolean(true),
+    "committed_text": Json::string("任务"),
+    "trap": Json::boolean(true),
+    "restored": Json::boolean(true),
+    "nbax_version": Json::number(5),
+    "keyboard_save": Json::boolean(true),
+    "palette_save": Json::boolean(true),
+  })
+}
+
+///|
 fn Rig::scenario_conflict(self : Rig, id : String) -> Unit raise {
   // The draft is dirty and based on the revision before the MCP write.
   let secret = "audit-conflict-\{self.nonce}"
@@ -1162,6 +1373,7 @@ fn run_verify(args : Args) -> Bool raise {
   rig.scenario_idle_and_stress()
   let ime_task = rig.scenario_ime()
   rig.scenario_conflict(ime_task)
+  rig.scenario_focus_keymap()
   rig.scenario_review()
   rig.scenario_replay()
   rig.scenario_sandbox()
