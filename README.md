@@ -316,7 +316,7 @@ node clients/tsx/verify_b3_e2e.mjs
 bash scripts/package_macos_preview.sh --verify
 ```
 
-`scripts/pre_merge_check.sh` enforces `moon fmt` + `git diff --exit-code`, prints any `moon info` `.mbti` interface diffs, runs `moon check --deny-warn` on the selected modules (`--module spec|server|tsx|desktop`), and runs each `--test` command.
+`scripts/pre_merge_check.sh` runs `moon fmt` on the packages of the selected modules and fails if any file under them changed, `.mbt` or `moon.pkg`; sibling checkouts named in `moon.work` are compared before and after, so the check fails rather than writing them. It prints any `moon info` change, runs `moon check --deny-warn` on the selected modules (`--module spec|server|tsx|desktop`; default: `spec` and `server`, plus `tsx` on macOS when `../nativebit` is present — pass `--module desktop` to include `desktop/`), and runs each `--test` command with `bash -eo pipefail -c`.
 
 Packaging writes `_build/dist/TaskDesk-macOS-Preview/` and
 `_build/dist/TaskDesk-macOS-Preview.zip`. With `--verify`, it extracts the ZIP
