@@ -309,11 +309,14 @@ Run these commands from the repository root. The server suite adds Guard Malloc
 on macOS. The desktop suite and preview packaging require macOS.
 
 ```sh
+bash scripts/pre_merge_check.sh --test "python3 scripts/verify_e2e.py"
 python3 scripts/verify_e2e.py
 python3 scripts/verify_desktop_e2e.py
 node clients/tsx/verify_b3_e2e.mjs
 bash scripts/package_macos_preview.sh --verify
 ```
+
+`scripts/pre_merge_check.sh` enforces `moon fmt` + `git diff --exit-code`, prints any `moon info` `.mbti` interface diffs, runs `moon check --deny-warn` on the selected modules (`--module spec|server|tsx|desktop`), and runs each `--test` command.
 
 Packaging writes `_build/dist/TaskDesk-macOS-Preview/` and
 `_build/dist/TaskDesk-macOS-Preview.zip`. With `--verify`, it extracts the ZIP

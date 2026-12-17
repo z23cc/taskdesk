@@ -12,12 +12,13 @@
 // drop proxy in front of it, and an independent `server --stdio` process as the
 // external MCP agent. Nothing here talks to the network beyond 127.0.0.1.
 
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
+import { withHarness, withTimeout } from "../../scripts/proc_harness.mjs";
 
 const TSX = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(TSX, "../..");
@@ -56,116 +57,89 @@ function build() {
   run("moon", ["build", "--deny-warn", "--target", "native", "./cmd/main"], join(ROOT, "server"));
 }
 
-const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
-
 // -- processes -----------------------------------------------------------------
 
-/** Line reader over a child's stdout, with every line kept for the transcript. */
-class Lines {
-  constructor(stream) {
-    this.lines = [];
-    this.waiters = [];
-    this.closed = false;
-    let pending = "";
-    stream.setEncoding("utf8");
-    stream.on("data", (chunk) => {
-      pending += chunk;
-      let at;
-      while ((at = pending.indexOf("\n")) >= 0) {
-        this.lines.push(pending.slice(0, at).replace(/\r$/, ""));
-        pending = pending.slice(at + 1);
-      }
-      this.wake();
-    });
-    stream.on("end", () => {
-      this.closed = true;
-      this.wake();
-    });
-  }
-  wake() {
-    for (const waiter of this.waiters.splice(0)) waiter();
-  }
-  changed() {
-    return new Promise((done) => this.waiters.push(done));
-  }
-}
-
 class Http {
-  constructor(db, label) {
-    this.log = "";
-    this.process = spawn(SERVER_BIN, ["--http", "--addr", "127.0.0.1:0", "--db", db], {
-      stdio: ["ignore", "ignore", "pipe"],
-    });
-    this.process.stderr.setEncoding("utf8");
-    this.process.stderr.on("data", (chunk) => (this.log += chunk));
+  constructor(harness, db, label) {
     this.label = label;
+    this.managed = harness.spawn(
+      label,
+      SERVER_BIN,
+      ["--http", "--addr", "127.0.0.1:0", "--db", db],
+      { stdio: ["ignore", "ignore", "pipe"] },
+    );
+    this.process = this.managed.process;
+  }
+  get log() {
+    return this.managed.err;
   }
   async start() {
-    const deadline = Date.now() + BOOT_MS;
-    while (Date.now() < deadline) {
-      const match = /^Listening on http:\/\/127\.0\.0\.1:(\d+)$/m.exec(this.log);
-      if (match) {
-        this.port = Number(match[1]);
-        return this;
-      }
-      assert(this.process.exitCode === null, () => `${this.label} exited:\n${this.log}`);
-      await sleep(10);
-    }
-    throw new Error(`${this.label} never reported its port`);
+    const match = await this.managed.waitForOutput(
+      `${this.label} startup`,
+      /^Listening on http:\/\/127\.0\.0\.1:(\d+)$/m,
+      BOOT_MS,
+      { stream: "err" },
+    );
+    this.port = Number(match[1]);
+    return this;
   }
   get url() {
     return `http://127.0.0.1:${this.port}`;
   }
   async kill() {
-    if (this.process.exitCode !== null || this.process.signalCode) return;
-    const exited = new Promise((done) => this.process.once("exit", done));
-    this.process.kill("SIGKILL");
-    await exited;
+    await this.managed.kill("SIGKILL");
   }
 }
 
 class Proxy {
-  constructor(upstreamPort) {
-    this.process = spawn("python3", ["-I", PROXY, "--upstream", `127.0.0.1:${upstreamPort}`, "--listen", "0"], {
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    this.lines = new Lines(this.process.stdout);
+  constructor(harness, upstreamPort) {
+    this.managed = harness.spawn(
+      "drop proxy",
+      "python3",
+      ["-I", PROXY, "--upstream", `127.0.0.1:${upstreamPort}`, "--listen", "0"],
+      { stdio: ["ignore", "pipe", "pipe"] },
+    );
+    this.process = this.managed.process;
   }
   async start() {
-    const deadline = Date.now() + BOOT_MS;
-    while (Date.now() < deadline) {
-      const match = /http:\/\/127\.0\.0\.1:(\d+)/.exec(this.lines.lines[0] ?? "");
-      if (match) {
-        this.port = Number(match[1]);
-        return this;
-      }
-      await Promise.race([this.lines.changed(), sleep(50)]);
-    }
-    throw new Error("the drop proxy never reported its port");
+    const match = await this.managed.waitForOutput(
+      "drop proxy startup",
+      /http:\/\/127\.0\.0\.1:(\d+)/,
+      BOOT_MS,
+      { stream: "out" },
+    );
+    this.port = Number(match[1]);
+    return this;
   }
   get url() {
     return `http://127.0.0.1:${this.port}`;
   }
   async admin(method, path, body, signal) {
-    const response = await fetch(this.url + path, { method, body, signal });
+    const response = await fetch(this.url + path, {
+      method,
+      body,
+      signal: signal ?? AbortSignal.timeout(BOOT_MS),
+    });
     return { status: response.status, text: await response.text() };
   }
   async state(signal) {
     return JSON.parse((await this.admin("GET", "/__state", undefined, signal)).text);
   }
-  stop() {
-    this.process.kill("SIGTERM");
+  async stop() {
+    await this.managed.terminate(2_000);
   }
 }
 
 /** An independent `server --stdio` process: a real external MCP agent. */
 class McpStdio {
-  constructor(db) {
-    this.process = spawn(SERVER_BIN, ["--stdio", "--db", db, "--subject", "agent-stdio"], {
-      stdio: ["pipe", "pipe", "ignore"],
-    });
-    this.lines = new Lines(this.process.stdout);
-    this.read = 0;
+  constructor(harness, db) {
+    this.managed = harness.spawn(
+      "stdio agent",
+      SERVER_BIN,
+      ["--stdio", "--db", db, "--subject", "agent-stdio"],
+      { stdio: ["pipe", "pipe", "ignore"] },
+    );
+    this.process = this.managed.process;
     this.nextId = 1;
   }
   send(method, params, id) {
@@ -175,12 +149,9 @@ class McpStdio {
     this.process.stdin.write(JSON.stringify(frame) + "\n");
   }
   async result(id) {
-    const deadline = Date.now() + BOOT_MS;
-    while (this.read >= this.lines.lines.length) {
-      assert(Date.now() < deadline && !this.lines.closed, `the STDIO agent never answered ${id}`);
-      await Promise.race([this.lines.changed(), sleep(100)]);
-    }
-    const response = JSON.parse(this.lines.lines[this.read++]);
+    const line = await this.managed.readLine(`STDIO agent response #${id}`, BOOT_MS);
+    assert(line !== null, `the STDIO agent closed before answering ${id}`);
+    const response = JSON.parse(line);
     assert(response.id === id && !response.error, () => JSON.stringify(response));
     return response.result;
   }
@@ -218,8 +189,13 @@ class McpStdio {
     assert(result.isError === false, () => JSON.stringify(result));
     return result.structuredContent;
   }
-  stop() {
-    this.process.stdin.end();
+  async stop() {
+    try {
+      this.process.stdin.end();
+    } catch {
+      // Ignore already-closed stdin.
+    }
+    await this.managed.terminate(2_000);
   }
 }
 
@@ -250,21 +226,27 @@ function assertNoPlaintext(db, markers) {
 }
 
 async function createTask(baseUrl, key, body) {
-  const response = await fetch(baseUrl + "/tasks", {
-    method: "POST",
-    headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json", "Idempotency-Key": key },
-    body: JSON.stringify(body),
-  });
+  const response = await withTimeout(
+    `createTask(${body.title})`,
+    BOOT_MS,
+    () =>
+      fetch(baseUrl + "/tasks", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json", "Idempotency-Key": key },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(BOOT_MS),
+      }),
+  );
   const text = await response.text();
   assert(response.status === 201, `create ${body.title}: ${response.status} ${text}`);
   return JSON.parse(text);
 }
 
 /** One SQLite file, one server, one proxy, the seeded B3 targets. */
-async function stack(tmp, label) {
+async function stack(harness, tmp, label) {
   const db = join(tmp, `${label}.db`);
-  const http = await new Http(db, `${label} server`).start();
-  const proxy = await new Proxy(http.port).start();
+  const http = await new Http(harness, db, `${label} server`).start();
+  const proxy = await new Proxy(harness, http.port).start();
   const targets = {};
   for (const [name, body] of [
     ["ime", { title: "B3 IME target", priority: 2 }],
@@ -273,23 +255,20 @@ async function stack(tmp, label) {
   ]) {
     targets[name] = await createTask(http.url, `b3-seed-${label}-${name}`, body);
   }
-  const stdio = await new McpStdio(db).initialize();
-  return { db, http, proxy, stdio, targets, extra: [] };
+  const stdio = await new McpStdio(harness, db).initialize();
+  return { harness, db, http, proxy, stdio, targets, extra: [] };
 }
 
 async function teardown(env) {
   if (!env) return;
-  env.stdio?.stop();
-  env.proxy?.stop();
-  await env.http?.kill();
-  for (const http of env.extra) await http.kill();
+  await env.harness.reapAll();
 }
 
 /** Kill the server mid-write, restart it on the same file, reopen the gate. */
 async function restartBehindProxy(env, tmp, label) {
   await env.http.kill();
   assert(env.http.process.signalCode === "SIGKILL", "the server was not SIGKILLed");
-  const next = await new Http(env.db, `${label} server (restarted)`).start();
+  const next = await new Http(env.harness, env.db, `${label} server (restarted)`).start();
   env.extra.push(next);
   assert((await env.proxy.admin("POST", "/__upstream", `127.0.0.1:${next.port}`)).status === 200, "re-point upstream");
   assert((await env.proxy.admin("POST", "/__open_gate")).status === 200, "open the gate");
@@ -320,39 +299,32 @@ function lostWriteFacts(db, taskId) {
 // -- macOS ---------------------------------------------------------------------
 
 class Markers {
-  constructor(process) {
-    this.process = process;
-    this.lines = new Lines(process.stdout);
-    this.stderr = "";
-    process.stderr.setEncoding("utf8");
-    process.stderr.on("data", (chunk) => (this.stderr += chunk));
-    this.read = 0;
+  constructor(managed) {
+    this.managed = managed;
+    this.lines = managed.stdoutLines;
   }
   async next(timeout = MARKER_MS) {
-    const deadline = Date.now() + timeout;
+    const deadline = performance.now() + timeout;
     for (;;) {
-      while (this.read < this.lines.lines.length) {
-        const line = this.lines.lines[this.read++];
-        const match = /^(B3_[A-Z0-9_]+)(?: (.*))?$/.exec(line);
-        if (!match) continue;
-        if (match[1] === "B3_FAIL") throw new Error(`${line}\n${this.transcript()}`);
-        return { tag: match[1], body: match[2] ? JSON.parse(match[2]) : {} };
-      }
-      assert(!this.lines.closed, () => `the host exited (${this.process.exitCode})\n${this.transcript()}`);
-      assert(Date.now() < deadline, () => `no marker for ${timeout} ms\n${this.transcript()}`);
-      await Promise.race([this.lines.changed(), sleep(200)]);
+      const remaining = Math.max(1, Math.ceil(deadline - performance.now()));
+      const line = await this.managed.readLine("macOS host marker", remaining);
+      assert(line !== null, () => `the host exited (${this.managed.exitCode})\n${this.transcript()}`);
+      const match = /^(B3_[A-Z0-9_]+)(?: (.*))?$/.exec(line);
+      if (!match) continue;
+      if (match[1] === "B3_FAIL") throw new Error(`${line}\n${this.transcript()}`);
+      return { tag: match[1], body: match[2] ? JSON.parse(match[2]) : {} };
     }
   }
   transcript() {
-    return `--- stdout ---\n${this.lines.lines.slice(-40).join("\n")}\n--- stderr ---\n${this.stderr.slice(-4000)}`;
+    return `--- stdout ---\n${this.lines.lines.slice(-40).join("\n")}\n--- stderr ---\n${this.managed.err.slice(-4000)}`;
   }
 }
 
 async function verifyMac(tmp) {
-  let env;
-  try {
-    env = await stack(tmp, "mac");
-    const child = spawn(
+  return await withHarness("b3-mac", async (harness) => {
+    const env = await stack(harness, tmp, "mac");
+    const child = harness.spawn(
+      "macOS host",
       MAC_BIN,
       ["--verify-live", env.proxy.url, "--token", TOKEN, "--bundle", BUNDLE, "--db", env.db, "--server-bin", SERVER_BIN],
       { cwd: TSX, stdio: ["ignore", "pipe", "pipe"] },
@@ -392,18 +364,16 @@ async function verifyMac(tmp) {
         break;
       }
     }
-    const code = await new Promise((done) => (child.exitCode !== null ? done(child.exitCode) : child.once("exit", done)));
+    const { code } = await child.waitForExit("macOS host exit", BOOT_MS);
     assert(code === 0, `the macOS host exited with ${code}`);
-    const output = host.lines.lines.join("\n") + host.stderr;
+    const output = host.lines.lines.join("\n") + child.err;
     const nonce = seen.B3_READY.nonce;
     const markers = [`audit-conflict-${nonce}`, `audit-drop-${nonce}`];
     for (const marker of markers) assert(!output.includes(marker), `the macOS host printed ${marker}`);
     assertNoPlaintext(env.db, markers);
     const after = lostWriteFacts(env.db, seen.B3_S4_REPLAYED.task);
     return summarize("mac", seen, mcp, lost, after, env);
-  } finally {
-    await teardown(env);
-  }
+  });
 }
 
 // -- shared assertions -----------------------------------------------------------

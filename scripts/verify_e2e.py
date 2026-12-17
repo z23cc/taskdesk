@@ -18,6 +18,8 @@ import time
 from contextlib import closing, contextmanager
 from pathlib import Path
 
+from proc_harness import ProcessHarness
+
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = ROOT / "_build/native/debug/build/z23cc/taskdesk_server/cmd/main/main.exe"
 GUARD_MALLOC = Path("/usr/lib/libgmalloc.dylib")
@@ -31,33 +33,29 @@ SEED_IDS = {"tsk_seed_welcome", "tsk_seed_agent", "tsk_seed_sse"}
 def launch(db, mode, env, *args):
     stdio = mode == "--stdio"
     log_path = db.with_name(db.name + mode + ".log")
-    with log_path.open("wb") as log:
-        process = subprocess.Popen(
+    with ProcessHarness(f"verify-e2e-{mode}") as harness:
+        managed = harness.spawn(
+            f"server {mode}",
             [str(BINARY), mode, "--db", str(db), *args],
             env=env,
             stdin=subprocess.PIPE if stdio else subprocess.DEVNULL,
             stdout=subprocess.PIPE if stdio else subprocess.DEVNULL,
-            stderr=log,
+            stderr_log_path=log_path,
         )
+        process = managed.process
         try:
             yield process, log_path
             if stdio:
                 process.stdin.close()
-                assert process.wait(timeout=TIMEOUT) == 0, process.returncode
+                assert managed.wait_for_exit("server --stdio exit", TIMEOUT) == 0, process.returncode
             elif process.returncode is None:
                 process.terminate()
-                code = process.wait(timeout=TIMEOUT)
+                code = managed.wait_for_exit("server --http exit", TIMEOUT)
                 assert code in (0, -signal.SIGTERM), code
         except Exception:
-            print(log_path.read_text(errors="replace"), file=sys.stderr, end="")
+            if log_path.is_file():
+                print(log_path.read_text(errors="replace"), file=sys.stderr, end="")
             raise
-        finally:
-            if process.poll() is None:
-                process.kill()
-                process.wait(timeout=TIMEOUT)
-            if stdio:
-                process.stdin.close()
-                process.stdout.close()
 
 
 def bound_port(process, log):

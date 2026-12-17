@@ -1,11 +1,11 @@
 // The Web half of verify_b3_e2e.mjs runs the live scenarios in Chrome and
 // Playwright WebKit. Field edits through assistive technology use the AX mirror.
 
-import { spawn } from "node:child_process";
 import { access } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
+import { waitUntil, withHarness, withTimeout } from "../../../scripts/proc_harness.mjs";
 
 const CHROME = process.env.CHROME_PATH ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const BUDGET_MS = 1_000;
@@ -140,95 +140,74 @@ async function withChrome(tsx, exercise) {
   return report;
 }
 
-async function withWebKit(exercise) {
+async function withWebKit(harness, exercise) {
   const modulePath = process.env.PLAYWRIGHT_MODULE;
   if (!modulePath) throw new Error("Set PLAYWRIGHT_MODULE to the installed Playwright entry point to run WebKit");
   const { webkit } = await import(pathToFileURL(modulePath));
-  const browser = await webkit.launch({ timeout: COMMAND_TIMEOUT_MS });
+  const browser = await withTimeout("WebKit launch", COMMAND_TIMEOUT_MS, () => webkit.launch({ timeout: COMMAND_TIMEOUT_MS }));
+  harness.onCleanup("WebKit browser", async () => {
+    await withTimeout("WebKit close", COMMAND_TIMEOUT_MS, () => browser.close());
+  });
   // Playwright's page timeouts do not cover evaluate or raw input.
-  async function bounded(operation, pending) {
-    let timer;
-    try {
-      return await Promise.race([
-        pending,
-        new Promise((_, reject) => {
-          timer = setTimeout(() => reject(new Error(`WebKit ${operation} timed out after ${COMMAND_TIMEOUT_MS} ms`)), COMMAND_TIMEOUT_MS);
-        }),
-      ]);
-    } finally {
-      clearTimeout(timer);
-    }
+  const bounded = (operation, pending) => withTimeout(`WebKit ${operation}`, COMMAND_TIMEOUT_MS, pending);
+  const page = await bounded("newPage", browser.newPage({ viewport: VIEWPORT }));
+  page.on("pageerror", (error) => console.error("[webkit] page error:", error));
+  // Playwright WebKit has no IME composition command. Deliver composition
+  // events to the focused textarea used by the real host fallback.
+  function composition(types, text) {
+    return bounded(types.join("/"), page.evaluate(({ types, text }) => {
+      const target = document.activeElement;
+      if (!target?.matches("textarea[data-nb-ime]")) throw new Error("Expected the focused IME textarea");
+      for (const type of types) {
+        target.dispatchEvent(new CompositionEvent(type, { data: text, bubbles: true }));
+      }
+    }, { types, text }));
   }
-  try {
-    const page = await bounded("newPage", browser.newPage({ viewport: VIEWPORT }));
-    page.on("pageerror", (error) => console.error("[webkit] page error:", error));
-    // Playwright WebKit has no IME composition command. Deliver composition
-    // events to the focused textarea used by the real host fallback.
-    function composition(types, text) {
-      return bounded(types.join("/"), page.evaluate(({ types, text }) => {
-        const target = document.activeElement;
-        if (!target?.matches("textarea[data-nb-ime]")) throw new Error("Expected the focused IME textarea");
-        for (const type of types) {
-          target.dispatchEvent(new CompositionEvent(type, { data: text, bubbles: true }));
-        }
-      }, { types, text }));
-    }
-    return await exercise({
-      ev: (expression) => bounded("evaluate", page.evaluate(expression)),
-      navigate: (url) => bounded("goto", page.goto(url, { waitUntil: "commit" })),
-      click: (x, y) => bounded("mouse.click", page.mouse.click(x, y)),
-      async wheel(x, y) {
-        await bounded("mouse.move", page.mouse.move(x, y));
-        await bounded("mouse.wheel", page.mouse.wheel(0, 120));
-      },
-      type: (text) => bounded("keyboard.type", page.keyboard.type(text)),
-      mark: (text) => composition(["compositionstart", "compositionupdate"], text),
-      commit: (text) => composition(["compositionend"], text),
-    });
-  } finally {
-    // Playwright force-kills the browser if graceful shutdown times out.
-    await browser.close();
-  }
+  return await exercise({
+    ev: (expression) => bounded("evaluate", page.evaluate(expression)),
+    navigate: (url) => bounded("goto", page.goto(url, { waitUntil: "commit" })),
+    click: (x, y) => bounded("mouse.click", page.mouse.click(x, y)),
+    async wheel(x, y) {
+      await bounded("mouse.move", page.mouse.move(x, y));
+      await bounded("mouse.wheel", page.mouse.wheel(0, 120));
+    },
+    type: (text) => bounded("keyboard.type", page.keyboard.type(text)),
+    mark: (text) => composition(["compositionstart", "compositionupdate"], text),
+    commit: (text) => composition(["compositionend"], text),
+  });
 }
 
 export async function verifyWeb(tmp, h, browser) {
-  let env, web;
-  try {
-    env = await h.stack(tmp, browser);
-    web = spawn(process.execPath, [join(h.TSX, "serve_web.mjs"), "--upstream", `127.0.0.1:${env.proxy.port}`, "--listen", "0", "--wasm", h.WEB_WASM], {
-      env: { ...process.env, TASKDESK_TOKEN: h.TOKEN },
-      stdio: ["ignore", "pipe", "inherit"],
-    });
-    const url = await new Promise((done, fail) => {
-      let out = "";
-      web.stdout.on("data", (chunk) => {
-        out += chunk;
-        const match = /listening on (http:\S+)/.exec(out);
-        if (match) done(match[1]);
-      });
-      web.once("exit", (code) => fail(new Error(`serve_web exited with ${code}`)));
-    });
+  return await withHarness(`b3-web-${browser}`, async (harness) => {
+    const env = await h.stack(harness, tmp, browser);
+    const web = harness.spawn(
+      "serve_web",
+      process.execPath,
+      [join(h.TSX, "serve_web.mjs"), "--upstream", `127.0.0.1:${env.proxy.port}`, "--listen", "0", "--wasm", h.WEB_WASM],
+      {
+        env: { ...process.env, TASKDESK_TOKEN: h.TOKEN },
+        stdio: ["ignore", "pipe", "inherit"],
+      },
+    );
+    const match = await web.waitForOutput("serve_web startup", /listening on (http:\S+)/, 20_000, { stream: "out" });
+    const url = match[1];
     const exercise = (page) => scenarios(page, url, env, tmp, h, browser);
-    return await (browser === "chrome" ? withChrome(h.TSX, exercise) : withWebKit(exercise));
-  } finally {
-    web?.kill();
-    await h.teardown(env);
-  }
+    return await (browser === "chrome" ? withChrome(h.TSX, exercise) : withWebKit(harness, exercise));
+  });
 }
 
 async function scenarios(page, url, env, tmp, h, browser) {
-  const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
   const { ev } = page;
   async function wait(label, expression, timeout = 15_000) {
-    const deadline = Date.now() + timeout;
-    for (;;) {
-      const value = await ev(expression);
-      if (value) return value;
-      if (Date.now() > deadline) {
-        throw new Error(`web: timed out waiting for ${label}: ${JSON.stringify(await ev("globalThis.__taskdesk?.state()"))}`);
-      }
-      await sleep(20);
-    }
+    return await waitUntil(
+      `web wait: ${label}`,
+      timeout,
+      () => ev(expression),
+      {
+        intervalMs: 20,
+        onTimeout: async () => JSON.stringify(await ev("globalThis.__taskdesk?.state()")),
+      },
+    );
   }
   const state = () => ev("__taskdesk.state()");
   const status = () => ev("__taskdesk.formStatus()");

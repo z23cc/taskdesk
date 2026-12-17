@@ -18,7 +18,6 @@ long the change stream took -- is asserted here against the SQLite file.
 import json
 import os
 import re
-import select
 import shlex
 import signal
 import sqlite3
@@ -28,6 +27,8 @@ import tempfile
 import time
 from contextlib import closing
 from pathlib import Path
+
+from proc_harness import Deadline, ProcessHarness, wait_until
 
 ROOT = Path(__file__).resolve().parents[1]
 SERVER_BIN = ROOT / "_build/native/debug/build/z23cc/taskdesk_server/cmd/main/main.exe"
@@ -71,59 +72,37 @@ def build():
 class Http:
     """One `server --http` process on an ephemeral port."""
 
-    def __init__(self, db, log_path):
+    def __init__(self, harness, db, log_path):
         self.db = db
         self.log_path = log_path
-        self.log = log_path.open("wb")
-        self.process = subprocess.Popen(
+        self.managed = harness.spawn(
+            "http server",
             [str(SERVER_BIN), "--http", "--addr", "127.0.0.1:0", "--db", str(db)],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
-            stderr=self.log,
+            stderr_log_path=log_path,
         )
-        self.port = self._bound_port()
-
-    def _bound_port(self):
-        deadline = time.monotonic() + BOOT_TIMEOUT
-        while time.monotonic() < deadline:
-            if self.process.poll() is not None:
-                raise RuntimeError(
-                    f"the server exited with {self.process.returncode}:\n"
-                    f"{self.log_path.read_text(errors='replace')}"
-                )
-            match = re.search(
-                r"^Listening on http://127\.0\.0\.1:(\d+)$",
-                self.log_path.read_text(errors="replace"),
-                re.MULTILINE,
-            )
-            if match:
-                return int(match[1])
-            time.sleep(0.01)
-        raise RuntimeError("the server never reported its bound port")
+        self.process = self.managed.process
+        match = self.managed.wait_for_log_match(
+            "http server bound port",
+            r"^Listening on http://127\.0\.0\.1:(\d+)$",
+            BOOT_TIMEOUT,
+        )
+        self.port = int(match[1])
 
     def kill(self):
         """SIGKILL, so nothing gets a chance to flush or shut down cleanly."""
-        if self.process.poll() is None:
-            self.process.send_signal(signal.SIGKILL)
-        self.process.wait(timeout=BOOT_TIMEOUT)
-        self.log.close()
+        self.managed.kill(signal.SIGKILL)
 
     def stop(self):
-        if self.process.poll() is None:
-            self.process.terminate()
-            try:
-                self.process.wait(timeout=BOOT_TIMEOUT)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait(timeout=BOOT_TIMEOUT)
-        if not self.log.closed:
-            self.log.close()
+        self.managed.terminate(grace_s=BOOT_TIMEOUT)
 
 
 class Proxy:
-    def __init__(self, upstream_port, log_path):
+    def __init__(self, harness, upstream_port, log_path):
         self.log_path = log_path
-        self.process = subprocess.Popen(
+        self.managed = harness.spawn(
+            "drop proxy",
             [
                 sys.executable,
                 "-I",
@@ -135,11 +114,11 @@ class Proxy:
             ],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=log_path.open("wb"),
-            text=True,
+            stderr_log_path=log_path,
         )
-        line = self.process.stdout.readline()
-        match = re.search(r"http://127\.0\.0\.1:(\d+)", line)
+        self.process = self.managed.process
+        line = self.managed.read_line("drop proxy bound port", BOOT_TIMEOUT)
+        match = re.search(r"http://127\.0\.0\.1:(\d+)", line or "")
         if not match:
             raise RuntimeError(f"the drop proxy did not report a port: {line!r}")
         self.port = int(match[1])
@@ -165,12 +144,7 @@ class Proxy:
         return json.loads(payload)
 
     def stop(self):
-        if self.process.poll() is None:
-            self.process.terminate()
-            try:
-                self.process.wait(timeout=BOOT_TIMEOUT)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
+        self.managed.terminate(grace_s=BOOT_TIMEOUT)
 
 
 class Desktop:
@@ -178,7 +152,7 @@ class Desktop:
 
     PREFIX = "[taskdesk] "
 
-    def __init__(self, base_url, db, log_path, harness=True):
+    def __init__(self, harness, base_url, db, log_path, harness_flag=True):
         self.log_path = log_path
         argv = [
             str(DESKTOP_BIN),
@@ -192,52 +166,43 @@ class Desktop:
             "--token",
             "human-alice",
         ]
-        if harness:
+        if harness_flag:
             argv.append("--harness")
-        self.process = subprocess.Popen(
+        self.managed = harness.spawn(
+            "taskdesk desktop",
             argv,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=log_path.open("wb"),
+            stderr_log_path=log_path,
         )
+        self.process = self.managed.process
         self.lines = []
-        # Read with `os.read` into our own buffer rather than through a
-        # `TextIOWrapper`. `readline` would pull a whole block off the pipe, so
-        # markers printed in a burst would sit unseen in Python's buffer while
-        # `select` reported nothing further to read -- which is exactly the state
-        # the desktop goes quiet in after AWAIT_STDIO and AWAIT_RESTART.
-        self.buffer = bytearray()
 
-    def read_line(self, timeout):
-        deadline = time.monotonic() + timeout
-        fd = self.process.stdout.fileno()
+    def read_line(self, operation, timeout):
+        deadline = Deadline(operation, timeout)
         while True:
-            while b"\n" in self.buffer:
-                raw, _, self.buffer = self.buffer.partition(b"\n")
-                line = raw.decode("utf-8", "replace").rstrip("\r")
-                self.lines.append(line)
-                if line.startswith(self.PREFIX):
-                    return line[len(self.PREFIX) :]
-            remaining = deadline - time.monotonic()
+            remaining = deadline.remaining()
             if remaining <= 0:
-                raise AssertionError(
-                    f"the desktop printed nothing for {timeout}s\n{self.transcript()}"
-                )
-            if not select.select([fd], [], [], remaining)[0]:
-                continue
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                code = self.process.wait(timeout=BOOT_TIMEOUT)
+                deadline.check(self.transcript())
+            line = self.managed.read_line(operation, remaining)
+            if line is None:
+                code = self.managed.wait_for_exit("desktop exit after EOF", BOOT_TIMEOUT)
                 raise AssertionError(
                     f"the desktop exited with {code}\n{self.transcript()}"
                 )
-            self.buffer.extend(chunk)
+            self.lines.append(line)
+            if line.startswith(self.PREFIX):
+                return line[len(self.PREFIX) :]
 
     def expect(self, name, timeout=MARKER_TIMEOUT):
         """Read until the named marker, returning its parsed `key=value` fields."""
-        deadline = time.monotonic() + timeout
+        operation = f"desktop marker {name}"
+        deadline = Deadline(operation, timeout)
         while True:
-            marker = self.read_line(max(1.0, deadline - time.monotonic()))
+            remaining = deadline.remaining()
+            if remaining <= 0:
+                deadline.check(self.transcript())
+            marker = self.read_line(operation, max(0.05, remaining))
             if marker.startswith("SMOKE FAILED"):
                 raise AssertionError(f"{marker}\n{self.transcript()}")
             head, _, rest = marker.partition(" ")
@@ -248,30 +213,25 @@ class Desktop:
                     if sep:
                         fields[key] = value
                 return fields
-            if time.monotonic() > deadline:
-                raise AssertionError(
-                    f"the desktop never printed {name}\n{self.transcript()}"
-                )
 
     def transcript(self):
         body = "\n".join(self.lines[-60:])
-        errors = self.log_path.read_text(errors="replace")
+        errors = self.log_path.read_text(errors="replace") if self.log_path.is_file() else ""
         return f"--- desktop stdout ---\n{body}\n--- desktop stderr ---\n{errors}"
 
     def wait(self, timeout=MARKER_TIMEOUT):
-        return self.process.wait(timeout=timeout)
+        return self.managed.wait_for_exit("desktop exit", timeout)
 
     def stop(self):
-        if self.process.poll() is None:
-            self.process.kill()
-            self.process.wait(timeout=BOOT_TIMEOUT)
+        self.managed.kill(signal.SIGKILL)
 
 
 class McpStdio:
     """An independent `server --stdio` process: a real external agent."""
 
-    def __init__(self, db, log_path):
-        self.process = subprocess.Popen(
+    def __init__(self, harness, db, log_path):
+        self.managed = harness.spawn(
+            "stdio agent",
             [
                 str(SERVER_BIN),
                 "--stdio",
@@ -282,9 +242,9 @@ class McpStdio:
             ],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=log_path.open("wb"),
+            stderr_log_path=log_path,
         )
-        self.buffer = bytearray()
+        self.process = self.managed.process
         self.next_id = 1
 
     def send(self, method, params=None, request_id=None):
@@ -297,17 +257,8 @@ class McpStdio:
         self.process.stdin.flush()
 
     def result(self, request_id, timeout=BOOT_TIMEOUT):
-        deadline = time.monotonic() + timeout
-        fd = self.process.stdout.fileno()
-        while b"\n" not in self.buffer:
-            remaining = deadline - time.monotonic()
-            assert remaining > 0 and select.select([fd], [], [], remaining)[0], (
-                f"the STDIO agent never answered request {request_id}"
-            )
-            chunk = os.read(fd, 4096)
-            assert chunk, "the STDIO agent closed before answering"
-            self.buffer.extend(chunk)
-        line, _, self.buffer = self.buffer.partition(b"\n")
+        line = self.managed.read_line(f"STDIO agent request {request_id}", timeout)
+        assert line is not None, "the STDIO agent closed before answering"
         response = json.loads(line)
         assert response.get("id") == request_id, response
         assert "error" not in response, response
@@ -355,10 +306,11 @@ class McpStdio:
         if self.process.poll() is None:
             try:
                 self.process.stdin.close()
-                self.process.wait(timeout=BOOT_TIMEOUT)
-            except (OSError, subprocess.TimeoutExpired):
-                self.process.kill()
-                self.process.wait(timeout=BOOT_TIMEOUT)
+                self.managed.wait_for_exit("STDIO agent graceful exit", BOOT_TIMEOUT)
+                return
+            except (OSError, TimeoutError):
+                pass
+        self.managed.kill(signal.SIGKILL)
 
 
 # -- SQLite assertions --------------------------------------------------------
@@ -402,218 +354,211 @@ def assert_no_audit_plaintext(db):
 
 def run(tmp):
     db = tmp / "taskdesk.db"
-    http = Http(db, tmp / "http-1.log")
-    proxy = Proxy(http.port, tmp / "proxy.log")
-    desktop = Desktop(proxy.base_url, db, tmp / "desktop.log")
-    stdio = None
-    second_http = None
+    desktop = None
     checks = []
-    try:
-        desktop.expect("START")
+    with ProcessHarness("desktop-e2e") as harness:
+        try:
+            http = Http(harness, db, tmp / "http-1.log")
+            proxy = Proxy(harness, http.port, tmp / "proxy.log")
+            desktop = Desktop(harness, proxy.base_url, db, tmp / "desktop.log")
+            desktop.expect("START")
 
-        # (1) First screen plus a live change stream.
-        ready = desktop.expect("READY")
-        assert int(ready["tasks"]) >= 3, ready
-        desktop.expect("SSE_OPEN")
-        checks.append(
-            f"1. first screen loaded {ready['tasks']} seeded tasks and the SSE stream reached Open"
-        )
+            # (1) First screen plus a live change stream.
+            ready = desktop.expect("READY")
+            assert int(ready["tasks"]) >= 3, ready
+            desktop.expect("SSE_OPEN")
+            checks.append(
+                f"1. first screen loaded {ready['tasks']} seeded tasks and the SSE stream reached Open"
+            )
 
-        # (2) All five controls, and a write-only note that reaches the request
-        #     but neither the draft snapshot nor the database.
-        desktop.expect("AUDIT_STAGED_ONLY")
-        created = desktop.expect("CREATED")
-        task_id = created["id"]
-        row = task_row(db, task_id)
-        assert row is not None, f"{task_id} is not in the database"
-        assert row[0] == "全控件新建任务 Native", row
-        assert (row[1], row[2], row[3]) == ("in_progress", 2, 1), row
-        assert_no_audit_plaintext(db)
-        with sql(db) as connection:
-            columns = connection.execute("PRAGMA table_xinfo(tasks)").fetchall()
-            assert columns and all(
-                column[1].casefold() != "audit_note" for column in columns
-            ), columns
-            payloads = connection.execute(
-                "SELECT payload_json FROM idempotency_receipts"
-            ).fetchall()
-        for (payload,) in payloads:
-            assert "audit_note" not in payload, payload
-        checks.append(
-            f"2. all five controls created {task_id} (status={row[1]} priority={row[2]}"
-            " needs_review=1); tasks has no audit_note column and the note is"
-            " absent from the snapshot, receipts and SQLite files"
-        )
+            # (2) All five controls, and a write-only note that reaches the request
+            #     but neither the draft snapshot nor the database.
+            desktop.expect("AUDIT_STAGED_ONLY")
+            created = desktop.expect("CREATED")
+            task_id = created["id"]
+            row = task_row(db, task_id)
+            assert row is not None, f"{task_id} is not in the database"
+            assert row[0] == "全控件新建任务 Native", row
+            assert (row[1], row[2], row[3]) == ("in_progress", 2, 1), row
+            assert_no_audit_plaintext(db)
+            with sql(db) as connection:
+                columns = connection.execute("PRAGMA table_xinfo(tasks)").fetchall()
+                assert columns and all(
+                    column[1].casefold() != "audit_note" for column in columns
+                ), columns
+                payloads = connection.execute(
+                    "SELECT payload_json FROM idempotency_receipts"
+                ).fetchall()
+            for (payload,) in payloads:
+                assert "audit_note" not in payload, payload
+            checks.append(
+                f"2. all five controls created {task_id} (status={row[1]} priority={row[2]}"
+                " needs_review=1); tasks has no audit_note column and the note is"
+                " absent from the snapshot, receipts and SQLite files"
+            )
 
-        # (3) The cross-field 422 reaches the accessibility tree.
-        validation = desktop.expect("VALIDATION_422")
-        assert validation["pointers"] == "/needs_review", validation
-        nbax = desktop.expect("NBAX_OK")
-        assert nbax["pointer"] == "/needs_review", nbax
-        assert int(nbax["invalid"]) >= 1 and int(nbax["error_nodes"]) >= 1, nbax
-        checks.append(
-            "3. status=done with needs_review=true was refused with task.validation"
-            f" and NBAX v5 published {nbax['invalid']} invalid control(s) and"
-            f" {nbax['error_nodes']} ErrorMessage node(s) on /needs_review"
-        )
+            # (3) The cross-field 422 reaches the accessibility tree.
+            validation = desktop.expect("VALIDATION_422")
+            assert validation["pointers"] == "/needs_review", validation
+            nbax = desktop.expect("NBAX_OK")
+            assert nbax["pointer"] == "/needs_review", nbax
+            assert int(nbax["invalid"]) >= 1 and int(nbax["error_nodes"]) >= 1, nbax
+            checks.append(
+                "3. status=done with needs_review=true was refused with task.validation"
+                f" and NBAX v5 published {nbax['invalid']} invalid control(s) and"
+                f" {nbax['error_nodes']} ErrorMessage node(s) on /needs_review"
+            )
 
-        # (4) An independent OS process writes the same file; the change has to
-        #     reach the desktop's SSE link inside the budget, without touching
-        #     the dirty draft.
-        awaiting = desktop.expect("AWAIT_STDIO")
-        assert awaiting["task"] == task_id, awaiting
-        stdio = McpStdio(db, tmp / "stdio.log")
-        stdio.initialize()
-        assert stdio.process.pid != http.process.pid
-        started = time.monotonic()
-        updated = stdio.update(
-            task_id,
-            int(awaiting["rev"]),
-            "e2e-stdio-1",
-            title="Agent STDIO 改写",
-        )
-        assert updated["updated_by"] == "agent-stdio", updated
-        # Measured to STDIO_SEEN, not to the raw frame: the requirement is that
-        # the change reaches the desktop *and* refreshes the list inside the
-        # budget. STDIO_SEEN is also the only marker the desktop guards with
-        # "the watermark moved", so a stale frame cannot satisfy it.
-        stdio_seen = desktop.expect("STDIO_SEEN", timeout=SSE_BUDGET + 8.0)
-        latency = time.monotonic() - started
-        assert stdio_seen["actor"] == "agent-stdio", stdio_seen
-        assert int(stdio_seen["rev"]) == updated["revision"], stdio_seen
-        assert latency <= SSE_BUDGET, f"the change took {latency:.3f}s to arrive"
-        frames = [
-            line
-            for line in desktop.lines
-            if "SSE_CHANGED" in line and "by agent-stdio" in line
-        ]
-        assert frames, f"no changed frame named agent-stdio\n{desktop.transcript()}"
-        checks.append(
-            f"4. an independent `server --stdio` process (pid {stdio.process.pid})"
-            f" wrote r{updated['revision']} and the desktop saw it over SSE in"
-            f" {latency:.3f}s, while the dirty draft kept its baseline and its text"
-        )
+            # (4) An independent OS process writes the same file; the change has to
+            #     reach the desktop's SSE link inside the budget, without touching
+            #     the dirty draft.
+            awaiting = desktop.expect("AWAIT_STDIO")
+            assert awaiting["task"] == task_id, awaiting
+            stdio = McpStdio(harness, db, tmp / "stdio.log")
+            stdio.initialize()
+            assert stdio.process.pid != http.process.pid
+            started = time.monotonic()
+            updated = stdio.update(
+                task_id,
+                int(awaiting["rev"]),
+                "e2e-stdio-1",
+                title="Agent STDIO 改写",
+            )
+            assert updated["updated_by"] == "agent-stdio", updated
+            # Measured to STDIO_SEEN, not to the raw frame: the requirement is that
+            # the change reaches the desktop *and* refreshes the list inside the
+            # budget. STDIO_SEEN is also the only marker the desktop guards with
+            # "the watermark moved", so a stale frame cannot satisfy it.
+            stdio_seen = desktop.expect("STDIO_SEEN", timeout=SSE_BUDGET + 8.0)
+            latency = time.monotonic() - started
+            assert stdio_seen["actor"] == "agent-stdio", stdio_seen
+            assert int(stdio_seen["rev"]) == updated["revision"], stdio_seen
+            assert latency <= SSE_BUDGET, f"the change took {latency:.3f}s to arrive"
+            frames = [
+                line
+                for line in desktop.lines
+                if "SSE_CHANGED" in line and "by agent-stdio" in line
+            ]
+            assert frames, f"no changed frame named agent-stdio\n{desktop.transcript()}"
+            checks.append(
+                f"4. an independent `server --stdio` process (pid {stdio.process.pid})"
+                f" wrote r{updated['revision']} and the desktop saw it over SSE in"
+                f" {latency:.3f}s, while the dirty draft kept its baseline and its text"
+            )
 
-        # (5) A real 409 over a stale draft, resolved by keeping it.
-        snapshot = desktop.expect("CONFLICT_SNAPSHOT")
-        assert int(snapshot["fields"]) >= 4, snapshot
-        resolved = desktop.expect("CONFLICT_RESOLVED")
-        row = task_row(db, task_id)
-        assert row[0] == HUMAN_TITLE, row
-        assert row[4] == int(resolved["rev"]), (row, resolved)
-        assert row[4] > updated["revision"], row
-        checks.append(
-            f"5. a real 409 produced a {snapshot['fields']}-field snapshot at"
-            f" r{snapshot['rev']}; Keep Local Draft re-based and committed"
-            f" r{row[4]} with the Chinese title intact on disk"
-        )
+            # (5) A real 409 over a stale draft, resolved by keeping it.
+            snapshot = desktop.expect("CONFLICT_SNAPSHOT")
+            assert int(snapshot["fields"]) >= 4, snapshot
+            resolved = desktop.expect("CONFLICT_RESOLVED")
+            row = task_row(db, task_id)
+            assert row[0] == HUMAN_TITLE, row
+            assert row[4] == int(resolved["rev"]), (row, resolved)
+            assert row[4] > updated["revision"], row
+            checks.append(
+                f"5. a real 409 produced a {snapshot['fields']}-field snapshot at"
+                f" r{snapshot['rev']}; Keep Local Draft re-based and committed"
+                f" r{row[4]} with the Chinese title intact on disk"
+            )
 
-        # (6) A write that lands and whose reply is cut, then SIGKILL, restart,
-        #     a write by another subject, and a replay under the frozen key.
-        desktop.expect("ARMED_DROP")
-        frozen = desktop.expect("AWAIT_RESTART")
-        frozen_key = frozen["key"]
-        assert proxy.state()["dropped"] == 1, proxy.state()
-        lost_row = task_row(db, task_id)
-        assert lost_row[0] == REPLAY_TITLE, lost_row
-        lost_revision = lost_row[4]
-        assert lost_revision == row[4] + 1, (lost_row, row)
-        landed = receipts_for(db, frozen_key)
-        assert len(landed) == 1, landed
-        assert landed[0][1] == "human-alice" and landed[0][3] == "ok", landed
+            # (6) A write that lands and whose reply is cut, then SIGKILL, restart,
+            #     a write by another subject, and a replay under the frozen key.
+            desktop.expect("ARMED_DROP")
+            frozen = desktop.expect("AWAIT_RESTART")
+            frozen_key = frozen["key"]
+            assert proxy.state()["dropped"] == 1, proxy.state()
+            lost_row = task_row(db, task_id)
+            assert lost_row[0] == REPLAY_TITLE, lost_row
+            lost_revision = lost_row[4]
+            assert lost_revision == row[4] + 1, (lost_row, row)
+            landed = receipts_for(db, frozen_key)
+            assert len(landed) == 1, landed
+            assert landed[0][1] == "human-alice" and landed[0][3] == "ok", landed
 
-        http.kill()
-        assert http.process.returncode == -signal.SIGKILL, http.process.returncode
-        second_http = Http(db, tmp / "http-2.log")
-        # A second writer moves the row past the lost write, so a replayed
-        # receipt that overwrote the cache would be visible as a regression
-        # rather than as a harmless no-op.
-        bump = stdio.update(
-            task_id,
-            lost_revision,
-            "e2e-stdio-bump",
-            title="Agent bump after restart",
-        )
-        assert bump["revision"] == lost_revision + 1, bump
-        proxy.admin("POST", "/__upstream", f"127.0.0.1:{second_http.port}")
-        proxy.admin("POST", "/__open_gate")
-        desktop.expect("GATE_OPEN")
-        restarted = desktop.expect("RESTARTED")
-        replayed = desktop.expect("REPLAYED")
-        assert replayed["key"] == frozen_key, replayed
-        assert int(replayed["receipt_rev"]) == lost_revision, (replayed, lost_revision)
-        assert int(replayed["cache_rev"]) > int(replayed["receipt_rev"]), replayed
-        after = receipts_for(db, frozen_key)
-        assert len(after) == 1, f"the replay wrote a second receipt: {after}"
-        assert after == landed, (after, landed)
-        with sql(db) as connection:
-            duplicates = connection.execute(
-                "SELECT COUNT(*) FROM tasks WHERE title = ?", (REPLAY_TITLE,)
-            ).fetchone()[0]
-            rows = connection.execute(
-                "SELECT COUNT(*) FROM tasks WHERE id = ?", (task_id,)
-            ).fetchone()[0]
-            updates = connection.execute(
-                "SELECT revision, actor FROM change_log"
-                " WHERE task_id = ? AND kind = 'updated' AND revision >= ?"
-                " ORDER BY seq",
-                (task_id, lost_revision),
-            ).fetchall()
-        assert duplicates == 0, "the replay wrote the lost task a second time"
-        assert rows == 1, rows
-        assert updates == [
-            (lost_revision, "human-alice"),
-            (bump["revision"], "agent-stdio"),
-        ], updates
-        checks.append(
-            f"6. the proxy cut one committed reply (r{lost_revision}); the desktop froze"
-            f" key {frozen_key}, survived a SIGKILL and restart, and replayed that"
-            f" key to the same stored receipt (r{replayed['receipt_rev']}) while the"
-            f" live cache stayed at r{replayed['cache_rev']}; one receipt and one"
-            " change_log entry for the lost write"
-        )
-        assert restarted["cache_rev"] == str(bump["revision"]), restarted
+            http.kill()
+            assert http.process.returncode == -signal.SIGKILL, http.process.returncode
+            second_http = Http(harness, db, tmp / "http-2.log")
+            # A second writer moves the row past the lost write, so a replayed
+            # receipt that overwrote the cache would be visible as a regression
+            # rather than as a harmless no-op.
+            bump = stdio.update(
+                task_id,
+                lost_revision,
+                "e2e-stdio-bump",
+                title="Agent bump after restart",
+            )
+            assert bump["revision"] == lost_revision + 1, bump
+            proxy.admin("POST", "/__upstream", f"127.0.0.1:{second_http.port}")
+            proxy.admin("POST", "/__open_gate")
+            desktop.expect("GATE_OPEN")
+            restarted = desktop.expect("RESTARTED")
+            replayed = desktop.expect("REPLAYED")
+            assert replayed["key"] == frozen_key, replayed
+            assert int(replayed["receipt_rev"]) == lost_revision, (replayed, lost_revision)
+            assert int(replayed["cache_rev"]) > int(replayed["receipt_rev"]), replayed
+            after = receipts_for(db, frozen_key)
+            assert len(after) == 1, f"the replay wrote a second receipt: {after}"
+            assert after == landed, (after, landed)
+            with sql(db) as connection:
+                duplicates = connection.execute(
+                    "SELECT COUNT(*) FROM tasks WHERE title = ?", (REPLAY_TITLE,)
+                ).fetchone()[0]
+                rows = connection.execute(
+                    "SELECT COUNT(*) FROM tasks WHERE id = ?", (task_id,)
+                ).fetchone()[0]
+                updates = connection.execute(
+                    "SELECT revision, actor FROM change_log"
+                    " WHERE task_id = ? AND kind = 'updated' AND revision >= ?"
+                    " ORDER BY seq",
+                    (task_id, lost_revision),
+                ).fetchall()
+            assert duplicates == 0, "the replay wrote the lost task a second time"
+            assert rows == 1, rows
+            assert updates == [
+                (lost_revision, "human-alice"),
+                (bump["revision"], "agent-stdio"),
+            ], updates
+            checks.append(
+                f"6. the proxy cut one committed reply (r{lost_revision}); the desktop froze"
+                f" key {frozen_key}, survived a SIGKILL and restart, and replayed that"
+                f" key to the same stored receipt (r{replayed['receipt_rev']}) while the"
+                f" live cache stayed at r{replayed['cache_rev']}; one receipt and one"
+                " change_log entry for the lost write"
+            )
+            assert restarted["cache_rev"] == str(bump["revision"]), restarted
 
-        # (7) Two-step confirmation, then a real delete.
-        deleted = desktop.expect("DELETED")
-        assert deleted["id"] == task_id, deleted
-        desktop.expect("TASKDESK_SMOKE_PASS")
-        code = desktop.wait(timeout=BOOT_TIMEOUT)
-        assert code == 0, f"the desktop exited with {code}\n{desktop.transcript()}"
-        assert task_row(db, task_id) is None, "the task is still in the database"
-        with sql(db) as connection:
-            kinds = connection.execute(
-                "SELECT kind, actor FROM change_log WHERE task_id = ? ORDER BY seq",
-                (task_id,),
-            ).fetchall()
-        assert kinds[0] == ("created", "human-alice"), kinds
-        assert kinds[-1] == ("deleted", "human-alice"), kinds
-        assert [actor for _, actor in kinds].count("agent-stdio") == 2, kinds
-        assert_no_audit_plaintext(db)
-        checks.append(
-            f"7. two-step confirmation deleted {task_id} from SQLite; its change_log"
-            f" reads {' -> '.join(kind for kind, _ in kinds)} across both subjects"
-        )
-        return checks
-    except Exception:
-        print(desktop.transcript(), file=sys.stderr)
-        for label, path in [
-            ("proxy", tmp / "proxy.log"),
-            ("http-1", tmp / "http-1.log"),
-            ("http-2", tmp / "http-2.log"),
-        ]:
-            if path.is_file():
-                print(f"--- {label} ---", file=sys.stderr)
-                print(path.read_text(errors="replace")[-4000:], file=sys.stderr)
-        raise
-    finally:
-        desktop.stop()
-        if stdio is not None:
-            stdio.stop()
-        proxy.stop()
-        http.stop()
-        if second_http is not None:
-            second_http.stop()
+            # (7) Two-step confirmation, then a real delete.
+            deleted = desktop.expect("DELETED")
+            assert deleted["id"] == task_id, deleted
+            desktop.expect("TASKDESK_SMOKE_PASS")
+            code = desktop.wait(timeout=BOOT_TIMEOUT)
+            assert code == 0, f"the desktop exited with {code}\n{desktop.transcript()}"
+            assert task_row(db, task_id) is None, "the task is still in the database"
+            with sql(db) as connection:
+                kinds = connection.execute(
+                    "SELECT kind, actor FROM change_log WHERE task_id = ? ORDER BY seq",
+                    (task_id,),
+                ).fetchall()
+            assert kinds[0] == ("created", "human-alice"), kinds
+            assert kinds[-1] == ("deleted", "human-alice"), kinds
+            assert [actor for _, actor in kinds].count("agent-stdio") == 2, kinds
+            assert_no_audit_plaintext(db)
+            checks.append(
+                f"7. two-step confirmation deleted {task_id} from SQLite; its change_log"
+                f" reads {' -> '.join(kind for kind, _ in kinds)} across both subjects"
+            )
+            return checks
+        except Exception:
+            if desktop is not None:
+                print(desktop.transcript(), file=sys.stderr)
+            for label, path in [
+                ("proxy", tmp / "proxy.log"),
+                ("http-1", tmp / "http-1.log"),
+                ("http-2", tmp / "http-2.log"),
+            ]:
+                if path.is_file():
+                    print(f"--- {label} ---", file=sys.stderr)
+                    print(path.read_text(errors="replace")[-4000:], file=sys.stderr)
+            raise
 
 
 def check_signed_bundle():
@@ -658,21 +603,17 @@ def check_trailing_slash_origin():
     """
     with tempfile.TemporaryDirectory(prefix="taskdesk-slash-") as directory:
         tmp = Path(directory)
-        http = Http(tmp / "slash.db", tmp / "slash-http.log")
-        try:
+        with ProcessHarness("desktop-trailing-slash") as harness:
+            http = Http(harness, tmp / "slash.db", tmp / "slash-http.log")
             desktop = Desktop(
+                harness,
                 f"http://127.0.0.1:{http.port}/",
                 tmp / "slash.db",
                 tmp / "slash-desktop.log",
-                harness=False,
+                harness_flag=False,
             )
-            try:
-                desktop.expect("SSE_OPEN", timeout=MARKER_TIMEOUT)
-                desktop.expect("TASKDESK_SMOKE_PASS", timeout=MARKER_TIMEOUT)
-            finally:
-                desktop.stop()
-        finally:
-            http.stop()
+            desktop.expect("SSE_OPEN", timeout=MARKER_TIMEOUT)
+            desktop.expect("TASKDESK_SMOKE_PASS", timeout=MARKER_TIMEOUT)
     return "9. --url with a trailing slash still reaches the stream and passes the smoke run"
 
 
@@ -745,8 +686,9 @@ def check_sigterm_takes_everything_down():
     before = server_pids()
     with tempfile.TemporaryDirectory(prefix="taskdesk-term-") as directory:
         log = Path(directory) / "term.log"
-        with log.open("wb") as sink:
-            run = subprocess.Popen(
+        with ProcessHarness("desktop-sigterm") as harness:
+            run_proc = harness.spawn(
+                "run.sh",
                 [
                     "bash",
                     str(ROOT / "scripts/run.sh"),
@@ -756,30 +698,20 @@ def check_sigterm_takes_everything_down():
                     str(Path(directory) / "term.db"),
                 ],
                 stdin=subprocess.DEVNULL,
-                stdout=sink,
+                stdout_log_path=log,
                 stderr=subprocess.STDOUT,
             )
-            try:
-                deadline = time.monotonic() + MARKER_TIMEOUT
-                while time.monotonic() < deadline:
-                    if "TaskDesk on http" in log.read_text(errors="replace"):
-                        break
-                    if run.poll() is not None:
-                        raise RuntimeError(
-                            f"run.sh exited early with {run.returncode}:\n"
-                            f"{log.read_text(errors='replace')[-4000:]}"
-                        )
-                    time.sleep(0.05)
-                else:
-                    raise RuntimeError("run.sh never reported its server")
-                run.send_signal(signal.SIGTERM)
-                started = time.monotonic()
-                code = run.wait(timeout=30)
-                elapsed = time.monotonic() - started
-            finally:
-                if run.poll() is None:
-                    run.kill()
-                    run.wait(timeout=BOOT_TIMEOUT)
+            run_proc.wait_for_log_match(
+                "run.sh startup",
+                r"TaskDesk on http",
+                MARKER_TIMEOUT,
+                log_path=log,
+                interval=0.05,
+            )
+            run_proc.process.send_signal(signal.SIGTERM)
+            started = time.monotonic()
+            code = run_proc.wait_for_exit("run.sh SIGTERM exit", 30)
+            elapsed = time.monotonic() - started
     assert code == 143, f"run.sh exited {code}, not 143 (SIGTERM)"
     leaked = server_pids() - before
     assert not leaked, f"SIGTERM left servers behind: {sorted(leaked)}"

@@ -28,12 +28,11 @@
 // rejections without spawnargs or the bearer token, every wait has a parent
 // deadline that kills and reaps, and `finally`/SIGINT/SIGTERM reap all.
 
-import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { performance } from "node:perf_hooks";
+import { ProcessHarness, withTimeout } from "../../scripts/proc_harness.mjs";
 
 const TSX = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(TSX, "../..");
@@ -61,109 +60,39 @@ function fail(message) {
 
 // -- children --------------------------------------------------------------------
 
-const live = new Set();
-const reapAll = () => {
-  for (const child of live) child.kill();
-};
-for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143]]) {
-  process.on(signal, () => {
-    reapAll();
-    process.exit(code);
-  });
-}
-
-class Child {
-  /** `mark`: a line-anchored regex; the time it first appears in stdout is kept. */
-  constructor(label, command, argv, { cwd, mark, stdout = "pipe" } = {}) {
-    this.label = label;
-    this.out = "";
-    this.err = "";
-    this.markAt = undefined;
-    this.started = performance.now();
-    this.startError = undefined;
-    this.closed = false;
-    live.add(this);
-    this.done = new Promise((resolveDone) => {
-      this.finish = (value) => {
-        this.closed = true;
-        live.delete(this);
-        resolveDone(value);
-      };
-    });
-    this.process = spawn(command, argv, { cwd, stdio: ["ignore", stdout, "pipe"] });
-    // The error object carries spawnargs (and so the token): keep only its code.
-    this.process.on("error", (error) => {
-      this.startError = error.code ?? "unknown error";
-      this.finish({ code: null, signal: null });
-    });
-    this.process.stdout?.setEncoding("utf8");
-    this.process.stdout?.on("data", (chunk) => {
-      this.out += chunk;
-      if (mark && this.markAt === undefined && mark.test(this.out)) this.markAt = performance.now() - this.started;
-    });
-    this.process.stderr.setEncoding("utf8");
-    this.process.stderr.on("data", (chunk) => (this.err += chunk));
-    this.process.on("close", (code, signal) => this.finish({ code, signal }));
-  }
-
-  /** Resolves with the exit status once stdout and stderr are fully read. */
-  async exit(deadlineMs) {
-    const timer = setTimeout(() => this.kill(), deadlineMs);
-    try {
-      const status = await this.done;
-      if (this.startError) fail(`${this.label} failed to start (${this.startError})`);
-      if (this.timedOut) fail(`${this.label} did not finish within ${deadlineMs} ms\n${this.tail()}`);
-      return status;
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
-  /** Waits until stdout/stderr matches `regex`, or fails at the deadline. */
-  async waitFor(regex, deadlineMs, where = "err") {
-    const end = performance.now() + deadlineMs;
-    for (;;) {
-      const match = regex.exec(this[where]);
-      if (match) return match;
-      if (this.startError) fail(`${this.label} failed to start (${this.startError})`);
-      if (this.closed) fail(`${this.label} exited before it was ready\n${this.tail()}`);
-      if (performance.now() > end) fail(`${this.label} was not ready within ${deadlineMs} ms\n${this.tail()}`);
-      await new Promise((r) => setTimeout(r, 10));
-    }
-  }
-
-  tail() {
-    return `--- stdout ---\n${this.out.slice(-600)}\n--- stderr ---\n${this.err.slice(-600)}`;
-  }
-
-  kill() {
-    if (this.closed) return;
-    this.timedOut = true;
-    this.process.kill("SIGKILL");
-  }
-
-  async reap() {
-    this.kill();
-    if (this.process.pid !== undefined) await this.done;
-    live.delete(this);
-  }
-}
+const harness = new ProcessHarness("b4-startup");
 
 async function startServer(db) {
-  const server = new Child("server", SERVER_BIN, ["--http", "--addr", "127.0.0.1:0", "--db", db], { stdout: "ignore" });
-  const [, port] = await server.waitFor(/^Listening on http:\/\/127\.0\.0\.1:(\d+)$/m, SERVER_START_MS);
+  const server = harness.spawn(
+    "server",
+    SERVER_BIN,
+    ["--http", "--addr", "127.0.0.1:0", "--db", db],
+    { stdio: ["ignore", "ignore", "pipe"], redact: clean },
+  );
+  const [, port] = await server.waitForOutput(
+    "server startup",
+    /^Listening on http:\/\/127\.0\.0\.1:(\d+)$/m,
+    SERVER_START_MS,
+    { stream: "err" },
+  );
   server.url = `http://127.0.0.1:${port}`;
   return server;
 }
 
 async function seed(url) {
   for (let i = 0; i < 3; i++) {
-    const response = await fetch(url + "/tasks", {
-      method: "POST",
-      headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json", "Idempotency-Key": `b4-seed-${i}` },
-      body: JSON.stringify({ title: `B4 startup ${i}`, priority: 2 }),
-      signal: AbortSignal.timeout(10_000),
-    });
+    const response = await withTimeout(
+      `seed task #${i}`,
+      10_000,
+      () =>
+        fetch(url + "/tasks", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json", "Idempotency-Key": `b4-seed-${i}` },
+          body: JSON.stringify({ title: `B4 startup ${i}`, priority: 2 }),
+          signal: AbortSignal.timeout(10_000),
+        }),
+      { redact: clean },
+    );
     if (response.status !== 201) fail(`seed ${i}: ${response.status} ${await response.text()}`);
   }
 }
@@ -176,18 +105,19 @@ const NUMBERS = {
 /** One launch: stdout read to `close`, then exactly one summary line, validated. */
 async function probe(url, windowed) {
   const prefix = windowed ? "B4W" : "B4";
-  const child = new Child(
-    windowed ? "windowed host" : "headless host",
+  const label = windowed ? "windowed host" : "headless host";
+  const child = harness.spawn(
+    label,
     MAC_BIN,
     [windowed ? "--startup-window" : "--startup-probe", url, "--token", TOKEN, "--bundle", BUNDLE],
-    { cwd: TSX, mark: new RegExp(`^${prefix}_FIRST_FRAME `, "m") },
+    { cwd: TSX, stdio: ["ignore", "pipe", "pipe"], mark: new RegExp(`^${prefix}_FIRST_FRAME `, "m"), redact: clean },
   );
   try {
-    const { code, signal } = await child.exit(PROBE_MS);
-    if (code !== 0) fail(`${child.label} exited ${code ?? signal}\n${child.tail()}`);
+    const { code, signal } = await child.waitForExit(`${label} startup probe`, PROBE_MS);
+    if (code !== 0) fail(`${child.label} exited ${code ?? signal}\n${child.tail(600)}`);
     const lines = child.out.split("\n").filter((l) => l.startsWith(`${prefix}_STARTUP `));
-    if (child.markAt === undefined) fail(`${child.label} printed no ${prefix}_FIRST_FRAME line\n${child.tail()}`);
-    if (lines.length !== 1) fail(`${child.label} printed ${lines.length} ${prefix}_STARTUP lines\n${child.tail()}`);
+    if (child.markAt === undefined) fail(`${child.label} printed no ${prefix}_FIRST_FRAME line\n${child.tail(600)}`);
+    if (lines.length !== 1) fail(`${child.label} printed ${lines.length} ${prefix}_STARTUP lines\n${child.tail(600)}`);
     let summary;
     try {
       summary = JSON.parse(lines[0].slice(lines[0].indexOf(" ") + 1));
@@ -263,8 +193,7 @@ try {
 } catch (error) {
   problems.push(clean(error.message));
 } finally {
-  reapAll();
-  await server?.reap();
+  await harness.reapAll();
   rmSync(tmp, { recursive: true, force: true });
 }
 if (problems.length) {
