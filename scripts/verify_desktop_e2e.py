@@ -28,7 +28,7 @@ import time
 from contextlib import closing
 from pathlib import Path
 
-from proc_harness import Deadline, ProcessHarness, wait_until
+from proc_harness import Deadline, ProcessHarness
 
 ROOT = Path(__file__).resolve().parents[1]
 SERVER_BIN = ROOT / "_build/native/debug/build/z23cc/taskdesk_server/cmd/main/main.exe"
@@ -117,6 +117,7 @@ class Proxy:
             stderr_log_path=log_path,
         )
         self.process = self.managed.process
+        # The port is on the first line and nowhere else.
         line = self.managed.read_line("drop proxy bound port", BOOT_TIMEOUT)
         match = re.search(r"http://127\.0\.0\.1:(\d+)", line or "")
         if not match:
@@ -178,13 +179,10 @@ class Desktop:
         self.process = self.managed.process
         self.lines = []
 
-    def read_line(self, operation, timeout):
-        deadline = Deadline(operation, timeout)
+    def read_line(self, operation, timeout_or_deadline):
+        deadline = Deadline.of(operation, timeout_or_deadline)
         while True:
-            remaining = deadline.remaining()
-            if remaining <= 0:
-                deadline.check(self.transcript())
-            line = self.managed.read_line(operation, remaining)
+            line = self.managed.read_line(operation, deadline, errors="replace")
             if line is None:
                 code = self.managed.wait_for_exit("desktop exit after EOF", BOOT_TIMEOUT)
                 raise AssertionError(
@@ -199,10 +197,7 @@ class Desktop:
         operation = f"desktop marker {name}"
         deadline = Deadline(operation, timeout)
         while True:
-            remaining = deadline.remaining()
-            if remaining <= 0:
-                deadline.check(self.transcript())
-            marker = self.read_line(operation, max(0.05, remaining))
+            marker = self.read_line(operation, deadline)
             if marker.startswith("SMOKE FAILED"):
                 raise AssertionError(f"{marker}\n{self.transcript()}")
             head, _, rest = marker.partition(" ")
@@ -257,9 +252,10 @@ class McpStdio:
         self.process.stdin.flush()
 
     def result(self, request_id, timeout=BOOT_TIMEOUT):
-        line = self.managed.read_line(f"STDIO agent request {request_id}", timeout)
-        assert line is not None, "the STDIO agent closed before answering"
-        response = json.loads(line)
+        raw_line = self.managed.read_line_bytes(f"STDIO agent request {request_id}", timeout)
+        assert raw_line is not None, "the STDIO agent closed before answering"
+        # json.loads decodes the bytes as strict UTF-8.
+        response = json.loads(raw_line)
         assert response.get("id") == request_id, response
         assert "error" not in response, response
         return response["result"]

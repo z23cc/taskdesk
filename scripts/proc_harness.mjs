@@ -1,12 +1,46 @@
-// Shared child-process ownership and per-operation deadline harness (Node).
-// Kept identical between nativebit/scripts/proc_harness.mjs and
-// taskdesk/scripts/proc_harness.mjs (verified by unit tests).
+// Child-process ownership and deadlines for verification scripts (Node, POSIX only).
+//
+// Byte-identical copies live in nativebit/scripts and taskdesk/scripts; proc_harness.py is the
+// Python twin with the same structure and names. The module keeps these invariants:
+//
+// 1. Ownership is per process group. Every child starts its own group and is registered in the
+//    same tick as `spawn`, so no signal can arrive between the two. A child is released only once
+//    its group has no live member (zombies awaiting their parent do not count), never merely
+//    because the leader exited.
+// 2. Every wait takes a budget in milliseconds or a shared `Deadline`, uses only the time left on
+//    it, checks it before reporting success and never extends it. `withTimeout` takes a function,
+//    so the work starts inside the budget.
+// 3. Cleanup is bounded: SIGTERM to each group, a grace period of real sleeps, SIGKILL, a bounded
+//    wait for the output pipes to close, then the pipes are destroyed and the failure is thrown.
+// 4. SIGINT, SIGTERM and SIGHUP kill every owned group and exit with 128 + signal number; the
+//    `exit` event kills whatever is still owned.
+// 5. Lines are bytes up to a newline. Bytes left without a newline at EOF are not a line; read
+//    them with `stdoutRemainder()`. `readLine` decodes strictly unless told otherwise.
+// 6. EPERM from kill(-pgid) means "group empty" only when listing the group finds no live member;
+//    otherwise it is thrown as `HarnessSignalError`.
+// 7. POSIX only: importing on Windows fails.
+// 8. Fault injection (NB_HARNESS_FAULT) is off unless the variable is set; whatever a callback
+//    throws, including null, is rethrown.
+// 9. Piped stdout/stderr are always drained, so a child never blocks on a full pipe nobody reads;
+//    `stdoutLimit`/`stderrLimit` keep only the tail of the text captures.
 
-import { spawn as nodeSpawn, spawnSync as nodeSpawnSync } from "node:child_process";
+import { spawn as nodeSpawn, spawnSync } from "node:child_process";
+import { readdirSync, readFileSync } from "node:fs";
+import { constants as osConstants } from "node:os";
 import { performance } from "node:perf_hooks";
+import { StringDecoder } from "node:string_decoder";
 
-const IS_WIN = process.platform === "win32";
-const IS_DARWIN = process.platform === "darwin";
+if (process.platform === "win32") {
+  throw new Error("proc_harness supports POSIX hosts only (macOS and Linux)");
+}
+
+export const GRACE_MS = 2_000;
+export const KILL_WAIT_MS = 2_000;
+export const PIPE_WAIT_MS = 1_000;
+export const POLL_MS = 20;
+// `onTimeout` runs after the deadline has passed, so it gets its own small fixed cap.
+export const DIAGNOSTIC_MS = 1_000;
+const TERMINATING_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"];
 
 export class HarnessTimeoutError extends Error {
   constructor(operation, timeoutMs, detail = "") {
@@ -15,62 +49,77 @@ export class HarnessTimeoutError extends Error {
     this.name = "HarnessTimeoutError";
     this.operation = operation;
     this.timeoutMs = timeoutMs;
+    this.detail = detail;
+  }
+}
+
+export class HarnessSignalError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "HarnessSignalError";
+  }
+}
+
+export class HarnessCleanupError extends Error {
+  constructor(problems) {
+    super(`cleanup failed:\n${problems.map((p) => `  - ${p}`).join("\n")}`);
+    this.name = "HarnessCleanupError";
+    this.problems = problems;
   }
 }
 
 export class HarnessFaultError extends Error {
-  constructor(fault, context = "") {
-    super(context ? `injected harness fault (${fault}): ${context}` : `injected harness fault (${fault})`);
+  constructor(fault, context) {
+    super(`injected harness fault (${fault}): ${context}`);
     this.name = "HarnessFaultError";
     this.fault = fault;
   }
 }
 
-function parseFaultSpec() {
-  const raw = process.env.NB_HARNESS_FAULT;
+function parseFault(raw) {
   if (!raw) return null;
-  const sep = raw.indexOf(":");
-  if (sep < 0) return { kind: raw, target: "" };
-  return { kind: raw.slice(0, sep), target: raw.slice(sep + 1) };
+  const at = raw.indexOf(":");
+  return at < 0 ? [raw, ""] : [raw.slice(0, at), raw.slice(at + 1)];
 }
 
-function maybeInjectTimeout(operation, timeoutMs) {
-  const fault = parseFaultSpec();
-  if (!fault || fault.kind !== "timeout") return;
-  if (!fault.target || operation.includes(fault.target)) {
-    throw new HarnessTimeoutError(operation, timeoutMs, "injected timeout fault");
-  }
-}
+const FAULT = parseFault(process.env.NB_HARNESS_FAULT);
 
-export function signalProcessGroup(pid, sig) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  if (IS_WIN) {
-    try {
-      process.kill(pid, sig);
-      return true;
-    } catch (err) {
-      if (err && err.code === "ESRCH") return false;
-      throw err;
+export class Deadline {
+  constructor(operation, timeoutMs) {
+    if (!(timeoutMs >= 0)) throw new RangeError(`${operation}: timeout must be >= 0, got ${timeoutMs}`);
+    this.operation = operation;
+    this.timeoutMs = timeoutMs;
+    this._end = performance.now() + timeoutMs;
+    this._signal = undefined;
+    if (FAULT !== null && FAULT[0] === "timeout" && operation.includes(FAULT[1])) {
+      throw new HarnessTimeoutError(operation, timeoutMs, "injected timeout fault");
     }
   }
-  try {
-    process.kill(-pid, sig);
-    return true;
-  } catch (err) {
-    if (err && err.code === "ESRCH") return false;
-    // On macOS (XNU), kill(-pgid, sig) returns EPERM when every remaining
-    // process in the group is already a zombie / exiting (it still succeeds
-    // if any live descendant remains).
-    if (err && err.code === "EPERM" && IS_DARWIN) return false;
-    throw err;
-  }
-}
 
-function killSyncWin(pid) {
-  try {
-    nodeSpawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore" });
-  } catch {
-    // Best-effort fallback.
+  static of(operation, budget) {
+    return budget instanceof Deadline ? budget : new Deadline(operation, budget);
+  }
+
+  remaining() {
+    return Math.max(0, this._end - performance.now());
+  }
+
+  expired() {
+    return performance.now() >= this._end;
+  }
+
+  /** An AbortSignal that aborts with a TimeoutError when the deadline passes. */
+  get signal() {
+    this._signal ??= AbortSignal.timeout(Math.ceil(this.remaining()));
+    return this._signal;
+  }
+
+  error(operation = this.operation, detail = "") {
+    return new HarnessTimeoutError(operation, this.timeoutMs, detail);
+  }
+
+  check(detail = "", operation = this.operation) {
+    if (this.expired()) throw this.error(operation, detail);
   }
 }
 
@@ -78,109 +127,186 @@ export function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-export async function withTimeout(operation, timeoutMs, promiseOrFn, { redact } = {}) {
-  maybeInjectTimeout(operation, timeoutMs);
-  const clean = redact ?? ((s) => s);
+const TIMED_OUT = Symbol("timed out");
+
+/** Settles like `promise`, or with TIMED_OUT after `ms`; a late rejection is absorbed. */
+async function raceTimer(promise, ms) {
+  promise.catch(() => {});
   let timer;
   try {
-    const pending = typeof promiseOrFn === "function" ? promiseOrFn() : promiseOrFn;
-    return await Promise.race([
-      pending,
-      new Promise((_, reject) => {
-        timer = setTimeout(() => {
-          reject(new HarnessTimeoutError(clean(operation), timeoutMs));
-        }, timeoutMs);
-      }),
-    ]);
+    return await Promise.race([promise, new Promise((resolve) => (timer = setTimeout(resolve, ms, TIMED_OUT)))]);
   } finally {
     clearTimeout(timer);
   }
 }
 
+/** Run `start(deadline)` and settle with its result, or throw once the deadline passes. */
+export async function withTimeout(operation, budget, start, { redact = (s) => s } = {}) {
+  if (typeof start !== "function") {
+    throw new TypeError(`withTimeout(${operation}) needs a function that starts the work`);
+  }
+  const deadline = Deadline.of(operation, budget);
+  deadline.check("", redact(operation));
+  const value = await raceTimer(Promise.resolve().then(() => start(deadline)), deadline.remaining());
+  if (value === TIMED_OUT || deadline.expired()) throw deadline.error(redact(operation));
+  return value;
+}
+
+/**
+ * Call `predicate(deadline)` until it returns a truthy value before the deadline. An async
+ * predicate is raced against the time left; a truthy value that arrives late is still a timeout.
+ * `onTimeout` supplies diagnostics and is capped at DIAGNOSTIC_MS.
+ */
 export async function waitUntil(
   operation,
-  timeoutMs,
+  budget,
   predicate,
-  { intervalMs = 20, onTimeout, redact } = {},
+  { intervalMs = POLL_MS, onTimeout, redact = (s) => s } = {},
 ) {
-  maybeInjectTimeout(operation, timeoutMs);
-  const clean = redact ?? ((s) => s);
-  const deadline = performance.now() + timeoutMs;
+  const deadline = Deadline.of(operation, budget);
   for (;;) {
-    const value = await predicate();
-    if (value) return value;
-    if (performance.now() >= deadline) {
-      const detail = onTimeout ? await onTimeout() : "";
-      throw new HarnessTimeoutError(clean(operation), timeoutMs, detail ? clean(String(detail)) : "");
+    let value = TIMED_OUT;
+    if (!deadline.expired()) {
+      value = await raceTimer(Promise.resolve().then(() => predicate(deadline)), deadline.remaining());
     }
-    const remaining = deadline - performance.now();
-    if (remaining <= 0) continue;
-    await sleep(Math.min(intervalMs, remaining));
+    if (value === TIMED_OUT || deadline.expired()) {
+      throw deadline.error(redact(operation), redact(await diagnose(onTimeout)));
+    }
+    if (value) return value;
+    await sleep(Math.min(intervalMs, deadline.remaining()));
   }
 }
 
-const activeHarnesses = new Set();
-let signalHandlersInstalled = false;
-
-function emergencyKillAllSync() {
-  for (const harness of activeHarnesses) {
-    harness._killAllSync();
+async function diagnose(onTimeout) {
+  if (!onTimeout) return "";
+  try {
+    const detail = await raceTimer(Promise.resolve().then(onTimeout), DIAGNOSTIC_MS);
+    return detail === TIMED_OUT ? `[diagnostics timed out after ${DIAGNOSTIC_MS} ms]` : String(detail ?? "");
+  } catch (error) {
+    return `[diagnostics failed: ${error?.message ?? error}]`;
   }
 }
 
-function installProcessHandlers() {
-  if (signalHandlersInstalled) return;
-  signalHandlersInstalled = true;
-  process.on("exit", () => {
-    emergencyKillAllSync();
-  });
-  for (const [sig, code] of [
-    ["SIGINT", 130],
-    ["SIGTERM", 143],
-  ]) {
-    process.on(sig, () => {
-      emergencyKillAllSync();
-      process.exit(code);
-    });
-  }
-}
+// -- process groups -----------------------------------------------------------------------------
 
-class LineBuffer {
-  constructor(stream, onChunk) {
-    this.lines = [];
-    this.waiters = [];
-    this.closed = false;
-    this.readIndex = 0;
-    let pending = "";
-    stream.setEncoding("utf8");
-    stream.on("data", (chunk) => {
-      if (onChunk) onChunk(chunk);
-      pending += chunk;
-      let at;
-      while ((at = pending.indexOf("\n")) >= 0) {
-        this.lines.push(pending.slice(0, at).replace(/\r$/, ""));
-        pending = pending.slice(at + 1);
+/** PIDs in process group `pgid` that are not zombies; throws if the group cannot be read. */
+function liveMembers(pgid) {
+  const live = [];
+  if (process.platform === "linux") {
+    for (const entry of readdirSync("/proc")) {
+      if (!/^\d+$/.test(entry)) continue;
+      let stat;
+      try {
+        stat = readFileSync(`/proc/${entry}/stat`, "latin1");
+      } catch {
+        continue;
       }
-      this._wake();
-    });
-    stream.on("end", () => {
-      if (pending.length > 0) {
-        this.lines.push(pending.replace(/\r$/, ""));
-        pending = "";
-      }
-      this.closed = true;
-      this._wake();
-    });
+      // The command name may contain spaces and parentheses; fields resume after the last ')'.
+      const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+      if (Number(fields[2]) === pgid && fields[0] !== "Z" && fields[0] !== "X") live.push(Number(entry));
+    }
+    return live;
   }
-
-  _wake() {
-    for (const waiter of this.waiters.splice(0)) waiter();
+  const listing = spawnSync("ps", ["-A", "-o", "pid=,pgid=,stat="], { encoding: "utf8", timeout: 5_000 });
+  if (listing.error || listing.status !== 0) {
+    throw new HarnessSignalError(`cannot list process group ${pgid}: ${listing.error?.message ?? listing.stderr}`);
   }
+  for (const row of listing.stdout.split("\n")) {
+    const parts = row.trim().split(/\s+/);
+    if (parts.length >= 3 && Number(parts[1]) === pgid && !parts[2].startsWith("Z")) live.push(Number(parts[0]));
+  }
+  return live;
+}
 
-  changed() {
-    return new Promise((resolve) => this.waiters.push(resolve));
+/** True while process group `pgid` has a member that is not a zombie. */
+export function groupAlive(pgid) {
+  try {
+    process.kill(-pgid, 0);
+  } catch (error) {
+    if (error.code === "ESRCH") return false;
+    if (error.code === "EPERM") return liveMembers(pgid).length > 0;
+    throw error;
+  }
+  // XNU's killpg1 skips zombies, so success means a live member answered.
+  return process.platform === "darwin" ? true : liveMembers(pgid).length > 0;
+}
+
+/**
+ * Send `sig` to group `pgid`. False if the group has no live member left.
+ *
+ * XNU answers EPERM for a group that holds only zombies; a sandbox that denies signals also
+ * answers EPERM while members are alive. Listing the group tells the two apart.
+ */
+export function signalProcessGroup(pgid, sig) {
+  if (!Number.isInteger(pgid) || pgid <= 0) throw new RangeError(`invalid process group ${pgid}`);
+  try {
+    process.kill(-pgid, sig);
+    return true;
+  } catch (error) {
+    if (error.code === "ESRCH") return false;
+    if (error.code !== "EPERM") throw error;
+    let live;
+    try {
+      live = liveMembers(pgid);
+    } catch (listing) {
+      throw new HarnessSignalError(`cannot signal process group ${pgid} (EPERM) and ${listing.message}`);
+    }
+    if (live.length) {
+      throw new HarnessSignalError(`cannot signal process group ${pgid} (EPERM; live members ${live.join(", ")})`);
+    }
+    return false;
   }
 }
+
+// -- signals and process exit -------------------------------------------------------------------
+
+const harnesses = new Set();
+let handlersInstalled = false;
+
+function killOwnedGroups() {
+  for (const harness of harnesses) {
+    for (const child of harness.children) {
+      if (child.gone || child.pgid === undefined) continue;
+      try {
+        process.kill(-child.pgid, "SIGKILL");
+      } catch {
+        // Best effort while the process is going down.
+      }
+    }
+  }
+}
+
+function onSignal(sig) {
+  killOwnedGroups();
+  if (process.listenerCount(sig) > 1) return;
+  process.exit(128 + osConstants.signals[sig]);
+}
+
+function installHandlers() {
+  if (handlersInstalled) return;
+  handlersInstalled = true;
+  process.on("exit", killOwnedGroups);
+  for (const sig of TERMINATING_SIGNALS) process.on(sig, onSignal);
+}
+
+// -- owned processes ------------------------------------------------------------------------------
+
+/** Text capture of one stream, keeping at most `limit` trailing characters. */
+class Capture {
+  constructor(limit) {
+    this.limit = limit;
+    this.text = "";
+    this.decoder = new StringDecoder("utf8");
+    this.eof = true;
+  }
+
+  append(chunk) {
+    this.text += this.decoder.write(chunk);
+    if (this.text.length > this.limit) this.text = this.text.slice(-this.limit);
+  }
+}
+
+const strictUtf8 = new TextDecoder("utf-8", { fatal: true });
 
 export class ManagedProcess {
   constructor(harness, label, command, argv, options = {}) {
@@ -189,236 +315,258 @@ export class ManagedProcess {
       env,
       stdio = ["ignore", "pipe", "pipe"],
       mark,
-      redact,
+      redact = (s) => String(s),
+      stdoutLimit = Infinity,
+      stderrLimit = Infinity,
     } = options;
     this.harness = harness;
     this.label = label;
-    this.redact = redact ?? ((s) => String(s));
-    this.out = "";
-    this.err = "";
+    this.redact = redact;
+    this.mark = mark;
     this.markAt = undefined;
-    this.started = performance.now();
+    this.gone = false;
+    this.spawned = false;
     this.startError = undefined;
-    this.closed = false;
     this.exited = false;
     this.exitCode = null;
     this.signalCode = null;
-    this.timedOut = false;
+    this._lines = [];
+    this._partial = Buffer.alloc(0);
+    this._out = new Capture(stdoutLimit);
+    this._err = new Capture(stderrLimit);
+    this._waiters = new Set();
+    this.started = performance.now();
 
-    this.done = new Promise((resolveDone) => {
-      this._resolveDone = (status) => {
-        if (this.closed) return;
-        this.closed = true;
-        this.exited = true;
-        this.exitCode = status.code;
-        this.signalCode = status.signal;
-        this.harness._untrack(this);
-        resolveDone(status);
-      };
+    this.process = nodeSpawn(command, argv, { cwd, env, stdio, detached: true });
+    this.pid = this.pgid = this.process.pid;
+    harness._register(this);
+
+    // The error object carries spawnargs, which may hold a token: keep only its code.
+    this.process.on("error", (error) => {
+      this.startError ??= error?.code ?? "unknown error";
+      this._wake();
     });
-
-    this.process = nodeSpawn(command, argv, {
-      cwd,
-      env,
-      stdio,
-      detached: !IS_WIN,
+    this.process.on("spawn", () => {
+      this.spawned = true;
+      this._wake();
     });
-    this.pid = this.process.pid;
-
-    // Never leak spawnargs (which may contain bearer tokens) in error messages.
-    this.process.on("error", (err) => {
-      this.startError = err?.code ?? this.redact(err?.message ?? "unknown spawn error");
-      this._resolveDone({ code: null, signal: null });
-    });
-
-    if (this.process.stdout) {
-      this.stdoutLines = new LineBuffer(this.process.stdout, (chunk) => {
-        this.out += chunk;
-        if (mark && this.markAt === undefined && mark.test(this.out)) {
-          this.markAt = performance.now() - this.started;
-        }
-      });
-    } else {
-      this.stdoutLines = null;
-    }
-
-    if (this.process.stderr) {
-      this.process.stderr.setEncoding("utf8");
-      this.process.stderr.on("data", (chunk) => {
-        this.err += chunk;
-      });
-    }
-
     this.process.on("exit", (code, signal) => {
       this.exited = true;
       this.exitCode = code;
       this.signalCode = signal;
+      this._wake();
     });
-    this.process.on("close", (code, signal) => {
-      this._resolveDone({ code, signal });
+    this.process.stdin?.on("error", () => {});
+    this._attach(this.process.stdout, this._out, true);
+    this._attach(this.process.stderr, this._err, false);
+  }
+
+  _attach(stream, capture, lines) {
+    if (!stream) return;
+    capture.eof = false;
+    stream.on("data", (chunk) => {
+      capture.append(chunk);
+      if (lines) {
+        this._splitLines(chunk);
+        if (this.mark && this.markAt === undefined && this.mark.test(capture.text)) {
+          this.markAt = performance.now() - this.started;
+        }
+      }
+      this._wake();
     });
+    stream.on("error", () => {});
+    stream.on("close", () => {
+      capture.eof = true;
+      this._wake();
+    });
+  }
+
+  _splitLines(chunk) {
+    let buffer = this._partial.length ? Buffer.concat([this._partial, chunk]) : chunk;
+    let at;
+    while ((at = buffer.indexOf(0x0a)) >= 0) {
+      const end = at > 0 && buffer[at - 1] === 0x0d ? at - 1 : at;
+      this._lines.push(Buffer.from(buffer.subarray(0, end)));
+      buffer = buffer.subarray(at + 1);
+    }
+    this._partial = Buffer.from(buffer);
+  }
+
+  _wake() {
+    for (const wake of this._waiters) wake();
+    this._waiters.clear();
+  }
+
+  /** Resolves on the next stream, exit or spawn event, or after `ms`. */
+  async _changed(ms) {
+    let wake;
+    const changed = new Promise((resolve) => (wake = resolve));
+    this._waiters.add(wake);
+    try {
+      await raceTimer(changed, ms);
+    } finally {
+      this._waiters.delete(wake);
+    }
   }
 
   get stdin() {
     return this.process.stdin;
   }
 
-  get stdout() {
-    return this.process.stdout;
+  get out() {
+    return this._out.text;
   }
 
-  get stderr() {
-    return this.process.stderr;
+  get err() {
+    return this._err.text;
   }
 
   tail(limit = 2000) {
-    return this.redact(`--- stdout ---\n${this.out.slice(-limit)}\n--- stderr ---\n${this.err.slice(-limit)}`);
-  }
-
-  async waitForSpawn(operation, timeoutMs = 10_000) {
-    maybeInjectTimeout(operation, timeoutMs);
-    if (this.startError) {
-      throw new Error(this.redact(`${this.label} failed to start (${this.startError})`));
-    }
-    if (this.pid !== undefined) return;
-    await withTimeout(
-      operation,
-      timeoutMs,
-      new Promise((resolve, reject) => {
-        this.process.once("spawn", resolve);
-        this.process.once("error", (err) => {
-          reject(new Error(this.redact(`${this.label} failed to start (${err?.code ?? "unknown error"})`)));
-        });
-      }),
-      { redact: this.redact },
+    return this.redact(
+      `--- ${this.label} stdout ---\n${this.out.slice(-limit)}\n--- ${this.label} stderr ---\n${this.err.slice(-limit)}`,
     );
   }
 
-  async waitForOutput(operation, regex, timeoutMs, { stream = "err" } = {}) {
-    maybeInjectTimeout(operation, timeoutMs);
-    return await waitUntil(
-      operation,
-      timeoutMs,
-      () => {
-        const text = stream === "out" ? this.out : this.err;
-        const match = regex.exec(text);
-        if (match) return match;
-        if (this.startError) {
-          throw new Error(this.redact(`${this.label} failed to start (${this.startError})`));
-        }
-        if (this.closed) {
-          throw new Error(
-            this.redact(`${this.label} exited (${this.signalCode ?? this.exitCode}) during ${operation}\n${this.tail()}`),
-          );
-        }
-        return null;
-      },
-      { intervalMs: 10, onTimeout: () => this.tail(), redact: this.redact },
-    );
+  _startFailure(operation) {
+    return new Error(this.redact(`${this.label} failed to start (${this.startError}) during ${operation}`));
   }
 
-  async readLine(operation, timeoutMs) {
-    maybeInjectTimeout(operation, timeoutMs);
-    if (!this.stdoutLines) {
-      throw new Error(`${this.label} has no piped stdout for ${operation}`);
-    }
-    const deadline = performance.now() + timeoutMs;
+  _timeout(deadline, operation, detail = this.tail()) {
+    return deadline.error(this.redact(operation), detail);
+  }
+
+  // -- waits --------------------------------------------------------------------------------------
+
+  async waitForSpawn(operation, budget) {
+    const deadline = Deadline.of(operation, budget);
     for (;;) {
-      if (this.stdoutLines.readIndex < this.stdoutLines.lines.length) {
-        return this.stdoutLines.lines[this.stdoutLines.readIndex++];
+      if (deadline.expired()) throw this._timeout(deadline, operation);
+      if (this.startError) throw this._startFailure(operation);
+      if (this.spawned) return;
+      await this._changed(deadline.remaining());
+    }
+  }
+
+  /** The next newline-terminated stdout line as a Buffer without its newline; null at EOF. */
+  async readLineBytes(operation, budget) {
+    const deadline = Deadline.of(operation, budget);
+    if (!this.process.stdout) throw new Error(`${this.label} has no piped stdout for ${operation}`);
+    for (;;) {
+      if (deadline.expired()) throw this._timeout(deadline, operation);
+      if (this._lines.length) return this._lines.shift();
+      if (this.startError) throw this._startFailure(operation);
+      if (this._out.eof) return null;
+      await this._changed(deadline.remaining());
+    }
+  }
+
+  /** The next stdout line decoded as UTF-8: `errors: "strict"` throws on bad bytes, "replace" substitutes. */
+  async readLine(operation, budget, { errors = "strict" } = {}) {
+    const raw = await this.readLineBytes(operation, budget);
+    if (raw === null) return null;
+    return errors === "strict" ? strictUtf8.decode(raw) : raw.toString("utf8");
+  }
+
+  /** Bytes after the last newline once stdout reached EOF; null while it is still open. */
+  stdoutRemainder() {
+    return this._out.eof ? Buffer.from(this._partial) : null;
+  }
+
+  /** Wait until the captured text of `stream` ("out" or "err") matches `regex`. */
+  async waitForOutput(operation, regex, budget, { stream = "err" } = {}) {
+    const deadline = Deadline.of(operation, budget);
+    const capture = stream === "out" ? this._out : this._err;
+    for (;;) {
+      if (deadline.expired()) throw this._timeout(deadline, operation);
+      const match = regex.exec(capture.text);
+      if (match) return match;
+      if (this.startError) throw this._startFailure(operation);
+      if (capture.eof && this.exited) {
+        throw new Error(
+          this.redact(`${this.label} exited (${this.signalCode ?? this.exitCode}) during ${operation}\n${this.tail()}`),
+        );
       }
-      if (this.startError) {
-        throw new Error(this.redact(`${this.label} failed to start (${this.startError})`));
+      await this._changed(deadline.remaining());
+    }
+  }
+
+  /** Wait for the leader to exit and its piped output to reach EOF; SIGKILL on timeout. */
+  async waitForExit(operation, budget) {
+    const deadline = Deadline.of(operation, budget);
+    for (;;) {
+      if (this.startError) throw this._startFailure(operation);
+      if (deadline.expired()) {
+        this._killQuietly();
+        let detail = this.tail();
+        if (this.exited) {
+          detail = `${this.label} exited (${this.signalCode ?? this.exitCode}) but another process still holds its output pipes open\n${detail}`;
+        }
+        throw this._timeout(deadline, operation, detail);
       }
-      if (this.stdoutLines.closed) {
-        return null;
-      }
-      const remaining = deadline - performance.now();
+      if (this.exited && this._out.eof && this._err.eof) return { code: this.exitCode, signal: this.signalCode };
+      await this._changed(deadline.remaining());
+    }
+  }
+
+  // -- signals and cleanup ------------------------------------------------------------------------
+
+  /** Send `sig` to the whole group; false once the group has no live member. */
+  sendSignal(sig) {
+    if (this.gone || this.pgid === undefined) return false;
+    return signalProcessGroup(this.pgid, sig);
+  }
+
+  /** Send `sig` to the group and wait (bounded) for the leader to exit. */
+  async kill(sig = "SIGKILL", timeoutMs = KILL_WAIT_MS) {
+    this.sendSignal(sig);
+    const end = performance.now() + timeoutMs;
+    while (!this.exited && this.pgid !== undefined) {
+      const remaining = end - performance.now();
       if (remaining <= 0) {
-        throw new HarnessTimeoutError(this.redact(operation), timeoutMs, this.tail());
+        throw new HarnessCleanupError([`${this.label} (pid ${this.pid}) did not exit within ${timeoutMs} ms of ${sig}`]);
       }
-      await Promise.race([this.stdoutLines.changed(), sleep(Math.min(50, remaining))]);
+      await this._changed(remaining);
     }
+    return { code: this.exitCode, signal: this.signalCode };
   }
 
-  async waitForExit(operation, timeoutMs) {
-    maybeInjectTimeout(operation, timeoutMs);
-    let timer;
-    let timedOut = false;
-    try {
-      const status = await Promise.race([
-        this.done,
-        new Promise((resolve) => {
-          timer = setTimeout(() => {
-            timedOut = true;
-            this.timedOut = true;
-            this.killSync("SIGKILL");
-            resolve(null);
-          }, timeoutMs);
-        }),
-      ]);
-      if (timedOut) {
-        if (this.pid !== undefined) await this.done;
-        throw new HarnessTimeoutError(this.redact(operation), timeoutMs, this.tail());
-      }
-      if (this.startError) {
-        throw new Error(this.redact(`${this.label} failed to start (${this.startError})`));
-      }
-      return status;
-    } finally {
-      clearTimeout(timer);
-    }
+  /** SIGTERM, grace, SIGKILL and pipe shutdown for this child alone; throws on failure. */
+  async terminate(graceMs = GRACE_MS) {
+    await this.harness._stop([this], graceMs);
   }
 
-  killSync(sig = "SIGKILL") {
-    if (this.pid === undefined) return;
-    if (IS_WIN) {
-      if (sig === "SIGKILL") {
-        killSyncWin(this.pid);
-      } else {
-        signalProcessGroup(this.pid, sig);
-      }
-      return;
-    }
-    signalProcessGroup(this.pid, sig);
-  }
-
-  async kill(sig = "SIGKILL") {
-    this.killSync(sig);
-    if (this.pid !== undefined) {
-      await this.done;
-    }
-    this.harness._untrack(this);
-  }
-
-  async terminate(graceMs = 3_000) {
-    if (this.pid === undefined) {
-      this.harness._untrack(this);
-      return;
-    }
-    if (!this.exited) {
-      this.killSync("SIGTERM");
-    } else if (!IS_WIN) {
-      // Leader may have exited while grandchildren remain in the process group.
-      signalProcessGroup(this.pid, "SIGTERM");
-    }
-    const deadline = performance.now() + graceMs;
-    while (performance.now() < deadline) {
-      if (this.closed && (IS_WIN || !signalProcessGroup(this.pid, 0))) {
-        this.harness._untrack(this);
-        return;
-      }
-      const remaining = deadline - performance.now();
-      if (remaining <= 0) break;
-      await Promise.race([this.done, sleep(Math.min(25, remaining))]);
-    }
-    this.killSync("SIGKILL");
-    await this.done;
-    this.harness._untrack(this);
-  }
-
-  async reap(graceMs = 1_000) {
+  async reap(graceMs = GRACE_MS) {
     await this.terminate(graceMs);
+  }
+
+  _killQuietly() {
+    try {
+      this.sendSignal("SIGKILL");
+    } catch {
+      // Reported by cleanup, which retries and lists the group.
+    }
+  }
+
+  _checkGone() {
+    if (!this.gone && (this.pgid === undefined || (this.exited && !groupAlive(this.pgid)))) this.gone = true;
+    return this.gone;
+  }
+
+  /** Wait for EOF on the output pipes until `end`, then destroy them. */
+  async _closeIo(end) {
+    let problem;
+    while (!(this._out.eof && this._err.eof)) {
+      const remaining = end - performance.now();
+      if (remaining <= 0) {
+        problem =
+          `${this.label} (pid ${this.pid}): its output pipes stayed open after the group exited ` +
+          `(held by a process outside the group); destroyed them`;
+        break;
+      }
+      await this._changed(remaining);
+    }
+    for (const stream of [this.process.stdin, this.process.stdout, this.process.stderr]) stream?.destroy();
+    return problem;
   }
 }
 
@@ -428,88 +576,112 @@ export class ProcessHarness {
     this.children = new Set();
     this.cleanups = [];
     this.spawnCount = 0;
-    installProcessHandlers();
-    activeHarnesses.add(this);
+    installHandlers();
+    harnesses.add(this);
+  }
+
+  _register(child) {
+    this.children.add(child);
   }
 
   spawn(label, command, argv, options = {}) {
     const child = new ManagedProcess(this, label, command, argv, options);
-    this.children.add(child);
     this.spawnCount += 1;
-
-    const fault = parseFaultSpec();
-    if (fault) {
-      if (fault.kind === "fail_after_spawn" && (!fault.target || label.includes(fault.target))) {
-        throw new HarnessFaultError(fault.kind, label);
-      }
-      if (fault.kind === "fail_after_n_spawns" && this.spawnCount === Number(fault.target)) {
-        throw new HarnessFaultError(fault.kind, `spawn #${this.spawnCount} (${label})`);
+    if (FAULT !== null) {
+      const [kind, target] = FAULT;
+      if (kind === "fail_after_spawn" && label.includes(target)) throw new HarnessFaultError(kind, label);
+      if (kind === "fail_after_n_spawns" && String(this.spawnCount) === target) {
+        throw new HarnessFaultError(kind, `spawn #${this.spawnCount} (${label})`);
       }
     }
     return child;
   }
 
-  onCleanup(label, fn) {
-    this.cleanups.push({ label, fn });
+  /** Run `fn` before the children are stopped, bounded by `timeoutMs`. */
+  onCleanup(label, fn, { timeoutMs = 10_000 } = {}) {
+    this.cleanups.push({ label, fn, timeoutMs });
   }
 
-  _untrack(child) {
-    this.children.delete(child);
-  }
-
-  _killAllSync() {
-    for (const child of [...this.children]) {
-      try {
-        child.killSync("SIGKILL");
-      } catch {
-        // Best-effort emergency shutdown.
-      }
-    }
-  }
-
-  async reapAll({ graceMs = 2_000 } = {}) {
-    const errors = [];
-    for (const { fn } of this.cleanups.splice(0).reverse()) {
-      try {
-        await fn();
-      } catch (err) {
-        errors.push(err);
-      }
-    }
-    const pending = [...this.children];
-    await Promise.all(
-      pending.map(async (child) => {
+  async _stop(children, graceMs) {
+    const problems = [];
+    const refused = new Map();
+    let live = children.filter((child) => !child._checkGone());
+    for (const [sig, waitMs] of [["SIGTERM", graceMs], ["SIGKILL", KILL_WAIT_MS]]) {
+      for (const child of live) {
         try {
-          await child.terminate(graceMs);
-        } catch (err) {
-          errors.push(err);
+          child.sendSignal(sig);
+        } catch (error) {
+          refused.set(child, error.message);
         }
-      }),
-    );
-    activeHarnesses.delete(this);
-    if (errors.length === 1) throw errors[0];
-    if (errors.length > 1) throw new AggregateError(errors, `${this.name}: cleanup errors`);
+      }
+      const end = performance.now() + waitMs;
+      while (live.length) {
+        live = live.filter((child) => !child._checkGone());
+        const remaining = end - performance.now();
+        if (!live.length || remaining <= 0) break;
+        await sleep(Math.min(POLL_MS, remaining));
+      }
+    }
+    for (const child of live) {
+      problems.push(refused.get(child) ?? `${child.label} (group ${child.pgid}) still has live members after SIGKILL`);
+    }
+    const pipesEnd = performance.now() + PIPE_WAIT_MS;
+    for (const problem of await Promise.all(children.map((child) => child._closeIo(pipesEnd)))) {
+      if (problem) problems.push(problem);
+    }
+    for (const child of children) if (child.gone) this.children.delete(child);
+    if (problems.length) throw new HarnessCleanupError(problems);
+  }
+
+  async reapAll({ graceMs = GRACE_MS } = {}) {
+    const problems = [];
+    for (const { label, fn, timeoutMs } of this.cleanups.splice(0).reverse()) {
+      try {
+        await withTimeout(`cleanup ${label}`, timeoutMs, fn);
+      } catch (error) {
+        problems.push(`cleanup ${label}: ${error?.message ?? error}`);
+      }
+    }
+    try {
+      await this._stop([...this.children], graceMs);
+    } catch (error) {
+      if (!(error instanceof HarnessCleanupError)) throw error;
+      problems.push(...error.problems);
+    }
+    if (!this.children.size) harnesses.delete(this);
+    if (problems.length) throw new HarnessCleanupError(problems);
   }
 }
 
+/** Attach a cleanup failure to the error that is already propagating. */
+function noteCleanupFailure(primary, cleanup) {
+  if (!(primary instanceof Error)) return cleanup;
+  const note = `\n[${cleanup.message}]`;
+  primary.cleanupError = cleanup;
+  primary.message += note;
+  if (typeof primary.stack === "string") primary.stack += note;
+  return primary;
+}
+
+/** Run `fn(harness)` and reap everything it spawned, whatever happens. */
 export async function withHarness(name, fn) {
-  if (typeof name === "function") {
-    fn = name;
-    name = "harness";
-  }
+  if (typeof name === "function") [name, fn] = ["harness", name];
   const harness = new ProcessHarness(name);
-  let primaryError;
+  let failed = false;
+  let failure;
   let result;
   try {
     result = await fn(harness);
-  } catch (err) {
-    primaryError = err;
+  } catch (error) {
+    failed = true;
+    failure = error;
   }
   try {
     await harness.reapAll();
-  } catch (cleanupErr) {
-    if (!primaryError) throw cleanupErr;
+  } catch (cleanup) {
+    if (!failed) throw cleanup;
+    throw noteCleanupFailure(failure, cleanup);
   }
-  if (primaryError) throw primaryError;
+  if (failed) throw failure;
   return result;
 }

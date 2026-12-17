@@ -149,13 +149,13 @@ async function withWebKit(harness, exercise) {
     await withTimeout("WebKit close", COMMAND_TIMEOUT_MS, () => browser.close());
   });
   // Playwright's page timeouts do not cover evaluate or raw input.
-  const bounded = (operation, pending) => withTimeout(`WebKit ${operation}`, COMMAND_TIMEOUT_MS, pending);
-  const page = await bounded("newPage", browser.newPage({ viewport: VIEWPORT }));
+  const bounded = (operation, fn) => withTimeout(`WebKit ${operation}`, COMMAND_TIMEOUT_MS, fn);
+  const page = await bounded("newPage", () => browser.newPage({ viewport: VIEWPORT }));
   page.on("pageerror", (error) => console.error("[webkit] page error:", error));
   // Playwright WebKit has no IME composition command. Deliver composition
   // events to the focused textarea used by the real host fallback.
   function composition(types, text) {
-    return bounded(types.join("/"), page.evaluate(({ types, text }) => {
+    return bounded(types.join("/"), () => page.evaluate(({ types, text }) => {
       const target = document.activeElement;
       if (!target?.matches("textarea[data-nb-ime]")) throw new Error("Expected the focused IME textarea");
       for (const type of types) {
@@ -164,14 +164,14 @@ async function withWebKit(harness, exercise) {
     }, { types, text }));
   }
   return await exercise({
-    ev: (expression) => bounded("evaluate", page.evaluate(expression)),
-    navigate: (url) => bounded("goto", page.goto(url, { waitUntil: "commit" })),
-    click: (x, y) => bounded("mouse.click", page.mouse.click(x, y)),
+    ev: (expression) => bounded("evaluate", () => page.evaluate(expression)),
+    navigate: (url) => bounded("goto", () => page.goto(url, { waitUntil: "commit" })),
+    click: (x, y) => bounded("mouse.click", () => page.mouse.click(x, y)),
     async wheel(x, y) {
-      await bounded("mouse.move", page.mouse.move(x, y));
-      await bounded("mouse.wheel", page.mouse.wheel(0, 120));
+      await bounded("mouse.move", () => page.mouse.move(x, y));
+      await bounded("mouse.wheel", () => page.mouse.wheel(0, 120));
     },
-    type: (text) => bounded("keyboard.type", page.keyboard.type(text)),
+    type: (text) => bounded("keyboard.type", () => page.keyboard.type(text)),
     mark: (text) => composition(["compositionstart", "compositionupdate"], text),
     commit: (text) => composition(["compositionend"], text),
   });

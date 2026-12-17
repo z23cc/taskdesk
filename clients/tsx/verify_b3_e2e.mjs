@@ -18,7 +18,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
-import { withHarness, withTimeout } from "../../scripts/proc_harness.mjs";
+import { Deadline, withHarness, withTimeout } from "../../scripts/proc_harness.mjs";
 
 const TSX = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(TSX, "../..");
@@ -102,12 +102,12 @@ class Proxy {
     this.process = this.managed.process;
   }
   async start() {
-    const match = await this.managed.waitForOutput(
-      "drop proxy startup",
-      /http:\/\/127\.0\.0\.1:(\d+)/,
-      BOOT_MS,
-      { stream: "out" },
-    );
+    // The port is on the first line and nowhere else.
+    const firstLine = await this.managed.readLine("drop proxy startup", BOOT_MS);
+    const match = /http:\/\/127\.0\.0\.1:(\d+)/.exec(firstLine ?? "");
+    if (!match) {
+      throw new Error(`the drop proxy did not report its port on its first line: ${JSON.stringify(firstLine)}`);
+    }
     this.port = Number(match[1]);
     return this;
   }
@@ -301,14 +301,15 @@ function lostWriteFacts(db, taskId) {
 class Markers {
   constructor(managed) {
     this.managed = managed;
-    this.lines = managed.stdoutLines;
+    this.lines = [];
   }
+  /** The next B3 marker; every line read counts against one deadline. */
   async next(timeout = MARKER_MS) {
-    const deadline = performance.now() + timeout;
+    const deadline = new Deadline("macOS host marker", timeout);
     for (;;) {
-      const remaining = Math.max(1, Math.ceil(deadline - performance.now()));
-      const line = await this.managed.readLine("macOS host marker", remaining);
+      const line = await this.managed.readLine("macOS host marker", deadline, { errors: "replace" });
       assert(line !== null, () => `the host exited (${this.managed.exitCode})\n${this.transcript()}`);
+      this.lines.push(line);
       const match = /^(B3_[A-Z0-9_]+)(?: (.*))?$/.exec(line);
       if (!match) continue;
       if (match[1] === "B3_FAIL") throw new Error(`${line}\n${this.transcript()}`);
@@ -316,7 +317,7 @@ class Markers {
     }
   }
   transcript() {
-    return `--- stdout ---\n${this.lines.lines.slice(-40).join("\n")}\n--- stderr ---\n${this.managed.err.slice(-4000)}`;
+    return `--- stdout ---\n${this.lines.slice(-40).join("\n")}\n--- stderr ---\n${this.managed.err.slice(-4000)}`;
   }
 }
 
@@ -366,7 +367,7 @@ async function verifyMac(tmp) {
     }
     const { code } = await child.waitForExit("macOS host exit", BOOT_MS);
     assert(code === 0, `the macOS host exited with ${code}`);
-    const output = host.lines.lines.join("\n") + child.err;
+    const output = child.out + child.err;
     const nonce = seen.B3_READY.nonce;
     const markers = [`audit-conflict-${nonce}`, `audit-drop-${nonce}`];
     for (const marker of markers) assert(!output.includes(marker), `the macOS host printed ${marker}`);
@@ -495,7 +496,11 @@ async function main() {
   for (const line of report) console.log("  " + line);
 }
 
-main().catch((error) => {
-  console.error(`B3 E2E FAILED: ${error.stack ?? error}`);
-  process.exit(1);
-});
+export { Http, Markers, McpStdio, Proxy };
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((error) => {
+    console.error(`B3 E2E FAILED: ${error?.stack ?? error}`);
+    process.exit(1);
+  });
+}

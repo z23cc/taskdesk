@@ -104,6 +104,61 @@ class FaultInjectionTests(unittest.TestCase):
         )
 
 
+sys.path.insert(0, str(ROOT / "scripts"))
+import verify_desktop_e2e as desktop_e2e  # noqa: E402
+from proc_harness import ProcessHarness  # noqa: E402
+
+
+@unittest.skipUnless(os.name == "posix", "requires POSIX")
+class LineProtocolTests(unittest.TestCase):
+    """Review finding B1: the desktop verifier reads only complete lines, decodes MCP replies
+    strictly and takes the drop proxy's port from its first line."""
+
+    def writer(self, harness, payload):
+        return harness.spawn("writer", [sys.executable, "-c", f"import os, time; os.write(1, {payload!r})"])
+
+    def mcp(self, harness, payload):
+        agent = desktop_e2e.McpStdio.__new__(desktop_e2e.McpStdio)
+        agent.managed = self.writer(harness, payload)
+        agent.process = agent.managed.process
+        return agent
+
+    def test_b1_mcp_reply_needs_its_newline(self):
+        with ProcessHarness("b1-mcp") as harness:
+            with self.assertRaisesRegex(AssertionError, "closed before answering"):
+                self.mcp(harness, b'{"id":3,"result":{}}').result(3, timeout=5)
+
+    def test_b1_mcp_reply_is_decoded_strictly(self):
+        with ProcessHarness("b1-mcp") as harness:
+            with self.assertRaises(UnicodeDecodeError):
+                self.mcp(harness, b'{"id":3,"result":{"x":"\xff"}}\n').result(3, timeout=5)
+
+    def test_b1_desktop_marker_needs_its_newline(self):
+        with tempfile.TemporaryDirectory() as directory, ProcessHarness("b1-marker") as harness:
+            desktop = desktop_e2e.Desktop.__new__(desktop_e2e.Desktop)
+            desktop.log_path = Path(directory) / "desktop.log"
+            desktop.lines = []
+            desktop.managed = self.writer(harness, b"[taskdesk] TASKDESK_SMOKE_PASS")
+            desktop.process = desktop.managed.process
+            with self.assertRaisesRegex(AssertionError, "the desktop exited"):
+                desktop.expect("TASKDESK_SMOKE_PASS", timeout=5)
+
+    def test_b1_proxy_port_comes_from_its_first_line(self):
+        with tempfile.TemporaryDirectory() as directory, ProcessHarness("b1-proxy") as harness:
+            fake = Path(directory) / "fake_proxy.py"
+            fake.write_text(
+                "import time\nprint('unexpected')\n"
+                "print('drop_proxy listening on http://127.0.0.1:34015', flush=True)\ntime.sleep(30)\n"
+            )
+            original = desktop_e2e.PROXY
+            desktop_e2e.PROXY = fake
+            try:
+                with self.assertRaisesRegex(RuntimeError, "did not report a port: 'unexpected'"):
+                    desktop_e2e.Proxy(harness, 1, Path(directory) / "proxy.log")
+            finally:
+                desktop_e2e.PROXY = original
+
+
 class ConsistencyTests(unittest.TestCase):
     def test_sibling_python_harness_matches(self):
         sibling = ROOT.parent / "nativebit"
@@ -112,37 +167,78 @@ class ConsistencyTests(unittest.TestCase):
         relative = "scripts/proc_harness.py"
         self.assertEqual((ROOT / relative).read_bytes(), (sibling / relative).read_bytes())
 
-    @unittest.skipUnless(shutil.which("moon") and shutil.which("bash"), "requires MoonBit and bash")
-    def test_pre_merge_check_blocks_unformatted_moonbit(self):
-        # The spec fixture allows this test to run without sibling MoonBit modules.
-        with tempfile.TemporaryDirectory(prefix="taskdesk-pre-merge-test-") as directory:
-            fixture = Path(directory)
-            (fixture / "scripts").mkdir()
-            (fixture / "spec").mkdir()
-            script = "scripts/pre_merge_check.sh"
-            shutil.copyfile(ROOT / script, fixture / script)
-            (fixture / "spec/moon.mod").write_text('name = "test/format_gate"\n')
-            (fixture / "spec/moon.pkg").touch()
-            source = fixture / "spec/fixture.mbt"
-            unformatted = b"///|\nfn format_gate_fixture()->Int{42}\n"
-            source.write_bytes(unformatted)
-            subprocess.run(
-                ["git", "init", "--quiet"], cwd=fixture, check=True, timeout=10
-            )
-            subprocess.run(
-                ["git", "add", "spec"], cwd=fixture, check=True, timeout=10
-            )
-            result = subprocess.run(
-                ["bash", script, "--module", "spec"], cwd=fixture, env=clean_environment(),
-                capture_output=True, text=True, timeout=60,
-            )
-            output = result.stdout + result.stderr
-            self.assertEqual(result.returncode, 1, output)
-            self.assertIn("FAIL: moon fmt produced formatting changes", output)
-            self.assertIn("spec/fixture.mbt", result.stderr)
-            self.assertNotIn("[2/4]", output)
-            self.assertNotEqual(source.read_bytes(), unformatted)
 
+FORMATTED_SOURCE = b"///|\npub fn answer() -> Int32 {\n  42\n}\n"
+UNFORMATTED_SOURCE = b"///|\npub fn answer()->Int{42}\n"
+
+
+@unittest.skipUnless(shutil.which("moon") and os.access("/bin/bash", os.X_OK), "requires MoonBit and /bin/bash")
+class PreMergeCheckTests(unittest.TestCase):
+    """scripts/pre_merge_check.sh on a one-module workspace whose moon.work also lists a sibling
+    checkout, under the system /bin/bash (3.2 on macOS)."""
+
+    def fixture(self):
+        directory = tempfile.TemporaryDirectory(prefix="taskdesk-pre-merge-test-")
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name) / "taskdesk"
+        (root / "scripts").mkdir(parents=True)
+        shutil.copyfile(ROOT / "scripts/pre_merge_check.sh", root / "scripts/pre_merge_check.sh")
+        (root / "moon.work").write_text('members = [\n  "./server",\n  "../sibling",\n]\n')
+        (root / "server").mkdir()
+        (root / "server/moon.mod").write_text('name = "test/server"\n')
+        (root / "server/moon.pkg").write_text("\n")
+        (root / "server/lib.mbt").write_bytes(FORMATTED_SOURCE)
+        sibling = Path(directory.name) / "sibling"
+        sibling.mkdir()
+        (sibling / "moon.mod").write_text('name = "test/sibling"\n')
+        (sibling / "moon.pkg").write_text("\n")
+        (sibling / "dirty.mbt").write_bytes(UNFORMATTED_SOURCE)
+        self.git(root, "init", "--quiet")
+        self.git(root, "add", "--all")
+        self.git(root, "-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "--quiet", "-m", "fixture")
+        return root, sibling
+
+    def git(self, root, *args):
+        subprocess.run(["git", *args], cwd=root, check=True, capture_output=True, timeout=30)
+
+    def check(self, root, *args):
+        result = subprocess.run(
+            ["/bin/bash", "scripts/pre_merge_check.sh", "--module", "server", *args],
+            cwd=root, env=clean_environment(), capture_output=True, text=True, timeout=120,
+        )
+        return result, result.stdout + result.stderr
+
+    def test_b4_sibling_checkout_is_never_written(self):
+        root, sibling = self.fixture()
+        result, output = self.check(root)
+        self.assertEqual((sibling / "dirty.mbt").read_bytes(), UNFORMATTED_SOURCE, output)
+        self.assertEqual(result.returncode, 0, output)
+        self.assertIn("[4/4] Running change-specific tests (0 command(s))", output)
+        self.assertIn("PRE_MERGE_CHECK_PASS", output)
+
+    def assert_blocked(self, relative, unformatted):
+        root, _ = self.fixture()
+        path = root / relative
+        path.write_bytes(unformatted)
+        self.git(root, "add", relative)
+        result, output = self.check(root)
+        self.assertEqual(result.returncode, 1, output)
+        self.assertIn("FAIL: moon fmt produced formatting changes", result.stderr)
+        self.assertIn(relative, result.stderr)
+        self.assertNotIn("[2/4]", output)
+        self.assertNotEqual(path.read_bytes(), unformatted)
+
+    def test_unformatted_source_is_blocked(self):
+        self.assert_blocked("server/lib.mbt", UNFORMATTED_SOURCE)
+
+    def test_b3_unformatted_moon_pkg_is_blocked(self):
+        self.assert_blocked("server/moon.pkg", b'import {\n      "moonbitlang/core/math"   ,\n}\n')
+
+    def test_b5_failing_pipeline_in_a_test_command_fails(self):
+        root, _ = self.fixture()
+        result, output = self.check(root, "--test", "true", "--test", "false | cat")
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertNotIn("PRE_MERGE_CHECK_PASS", output)
 
 if __name__ == "__main__":
     unittest.main()

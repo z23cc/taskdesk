@@ -1,114 +1,111 @@
-"""Shared child-process ownership and per-operation deadline harness (Python).
+"""Child-process ownership and deadlines for verification scripts (Python, POSIX only).
 
-Kept identical between nativebit/scripts/proc_harness.py and
-taskdesk/scripts/proc_harness.py (verified by unit tests).
+Byte-identical copies live in nativebit/scripts and taskdesk/scripts; proc_harness.mjs is the
+Node twin with the same structure and names. The module keeps these invariants:
+
+1. Ownership is per process group. Every child starts its own group and is registered before
+   `spawn` returns; SIGINT/SIGTERM/SIGHUP arriving between fork and registration are deferred
+   until registration is done. A child is released only once its group has no live member
+   (zombies awaiting their parent do not count), never merely because the leader exited.
+2. Every wait takes a budget in seconds or a shared `Deadline`, uses only the time left on it,
+   checks it before reporting success and never extends it.
+3. Cleanup is bounded: SIGTERM to each group, a grace period of real sleeps, SIGKILL, a bounded
+   wait for the output pipes to close, then the pipes are detached and the failure is raised.
+4. SIGINT, SIGTERM and SIGHUP kill every owned group and exit with 128 + signal number; normal
+   and abnormal interpreter exit kill whatever is still owned.
+5. Lines are bytes up to a newline. Bytes left without a newline at EOF are not a line; read them
+   with `stdout_remainder()`. Callers choose how to decode.
+6. EPERM from killpg means "group empty" only when listing the group finds no live member;
+   otherwise it is raised as `HarnessSignalError`.
+7. POSIX only: importing on Windows fails.
+8. Fault injection (NB_HARNESS_FAULT) is off unless the variable is set.
+9. Piped stdout/stderr are always drained by a reader thread, so a child never blocks on a full
+   pipe nobody reads; `stdout_limit`/`stderr_limit` keep only the tail of the text captures.
 """
 
 from __future__ import annotations
 
 import atexit
+import collections
+import contextlib
 import os
 import re
-import select
+import selectors
 import signal
 import subprocess
 import sys
+import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
-IS_WIN = sys.platform == "win32"
-IS_DARWIN = sys.platform == "darwin"
+if os.name != "posix":
+    raise ImportError("proc_harness supports POSIX hosts only (macOS and Linux)")
+
+GRACE_S = 2.0
+KILL_WAIT_S = 2.0
+PIPE_WAIT_S = 1.0
+POLL_S = 0.02
+TERMINATING_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 
 class HarnessTimeoutError(TimeoutError):
-    """Raised when a harness operation exceeds its deadline."""
+    """An operation ran out of its budget."""
 
     def __init__(self, operation: str, timeout_s: float, detail: str = "") -> None:
         self.operation = operation
         self.timeout_s = timeout_s
         self.detail = detail
-        base = f"{operation} timed out after {timeout_s:.3g}s"
+        base = f"{operation} timed out after {timeout_s:g} s"
         super().__init__(f"{base}\n{detail}" if detail else base)
 
 
+class HarnessSignalError(OSError):
+    """A process group with live members refused a signal."""
+
+
+class HarnessCleanupError(RuntimeError):
+    """Cleanup could not confirm that every owned process and pipe is gone."""
+
+    def __init__(self, problems: list[str]) -> None:
+        self.problems = problems
+        super().__init__("cleanup failed:\n" + "\n".join(f"  - {p}" for p in problems))
+
+
 class HarnessFaultError(RuntimeError):
-    """Raised when NB_HARNESS_FAULT injects a failure."""
+    """Raised where NB_HARNESS_FAULT injects a failure."""
 
-    def __init__(self, fault: str, context: str = "") -> None:
+    def __init__(self, fault: str, context: str) -> None:
         self.fault = fault
-        msg = f"injected harness fault ({fault}): {context}" if context else f"injected harness fault ({fault})"
-        super().__init__(msg)
+        super().__init__(f"injected harness fault ({fault}): {context}")
 
 
-def _parse_fault_spec() -> tuple[str, str] | None:
-    raw = os.environ.get("NB_HARNESS_FAULT", "")
+def _parse_fault(raw: str) -> tuple[str, str] | None:
     if not raw:
         return None
-    if ":" not in raw:
-        return raw, ""
-    kind, target = raw.split(":", 1)
+    kind, _, target = raw.partition(":")
     return kind, target
 
 
-def _maybe_inject_timeout(operation: str, timeout_s: float) -> None:
-    fault = _parse_fault_spec()
-    if fault is None:
-        return
-    kind, target = fault
-    if kind == "timeout" and (not target or target in operation):
-        raise HarnessTimeoutError(operation, timeout_s, "injected timeout fault")
-
-
-def signal_process_group(pid: int | None, sig: int) -> bool:
-    """Signal a child's process group (POSIX) or process (Windows).
-
-    Returns True if at least one live process was signalled, False if gone.
-    """
-    if not pid or pid <= 0:
-        return False
-    if IS_WIN:
-        try:
-            os.kill(pid, sig)
-            return True
-        except ProcessLookupError:
-            return False
-    try:
-        os.killpg(pid, sig)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        # On macOS (XNU), killpg() returns EPERM when every remaining member
-        # of the process group is already a zombie / exiting (it still
-        # succeeds if any live descendant remains).
-        if IS_DARWIN:
-            return False
-        raise
-
-
-def _kill_win_tree(pid: int) -> None:
-    try:
-        subprocess.run(
-            ["taskkill", "/PID", str(pid), "/T", "/F"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
-    except OSError:
-        pass
+_FAULT = _parse_fault(os.environ.get("NB_HARNESS_FAULT", ""))
 
 
 class Deadline:
-    """Tracks a monotonic deadline for one named operation."""
+    """An absolute monotonic deadline shared by every wait of one operation."""
 
     def __init__(self, operation: str, timeout_s: float) -> None:
+        if not timeout_s >= 0:
+            raise ValueError(f"{operation}: timeout must be >= 0, got {timeout_s!r}")
         self.operation = operation
         self.timeout_s = timeout_s
         self._end = time.monotonic() + timeout_s
-        _maybe_inject_timeout(operation, timeout_s)
+        if _FAULT is not None and _FAULT[0] == "timeout" and _FAULT[1] in operation:
+            raise HarnessTimeoutError(operation, timeout_s, "injected timeout fault")
+
+    @classmethod
+    def of(cls, operation: str, budget: float | Deadline) -> Deadline:
+        return budget if isinstance(budget, Deadline) else cls(operation, budget)
 
     def remaining(self) -> float:
         return max(0.0, self._end - time.monotonic())
@@ -116,63 +113,188 @@ class Deadline:
     def expired(self) -> bool:
         return time.monotonic() >= self._end
 
-    def check(self, detail: str = "") -> None:
+    def error(self, operation: str | None = None, detail: str = "") -> HarnessTimeoutError:
+        return HarnessTimeoutError(operation or self.operation, self.timeout_s, detail)
+
+    def check(self, detail: str = "", operation: str | None = None) -> None:
         if self.expired():
-            raise HarnessTimeoutError(self.operation, self.timeout_s, detail)
+            raise self.error(operation, detail)
 
 
 def wait_until(
     operation: str,
-    timeout_s: float,
-    predicate: Callable[[], Any],
+    budget: float | Deadline,
+    predicate: Callable[[Deadline], Any],
     *,
-    interval: float = 0.02,
+    interval: float = POLL_S,
     on_timeout: Callable[[], str] | None = None,
 ) -> Any:
-    deadline = Deadline(operation, timeout_s)
+    """Call `predicate(deadline)` until it returns a truthy value before the deadline.
+
+    A predicate that blocks must bound itself by `deadline.remaining()`; a truthy value that
+    arrives after the deadline is still a timeout. `on_timeout` must not block.
+    """
+    deadline = Deadline.of(operation, budget)
     while True:
-        value = predicate()
+        value = None if deadline.expired() else predicate(deadline)
+        if deadline.expired():
+            raise deadline.error(operation, on_timeout() if on_timeout is not None else "")
         if value:
             return value
-        if deadline.expired():
-            detail = on_timeout() if on_timeout is not None else ""
-            raise HarnessTimeoutError(operation, timeout_s, detail)
         time.sleep(min(interval, deadline.remaining()))
 
 
-_active_harnesses: set[ProcessHarness] = set()
+# -- process groups -------------------------------------------------------------------------
+
+
+def _live_members(pgid: int) -> list[int]:
+    """PIDs in process group `pgid` that are not zombies; raises if the group cannot be read."""
+    live = []
+    if sys.platform.startswith("linux"):
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            try:
+                with open(f"/proc/{entry}/stat", "rb") as handle:
+                    stat = handle.read()
+            except OSError:
+                continue
+            # The command name may contain spaces and parentheses; fields resume after the last ')'.
+            fields = stat[stat.rfind(b")") + 2 :].split()
+            if int(fields[2]) == pgid and fields[0] not in (b"Z", b"X"):
+                live.append(int(entry))
+        return live
+    try:
+        listing = subprocess.run(
+            ["ps", "-A", "-o", "pid=,pgid=,stat="],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5, check=True,
+        ).stdout
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise HarnessSignalError(f"cannot list process group {pgid}: {exc}") from None
+    for row in listing.splitlines():
+        parts = row.split()
+        if len(parts) >= 3 and int(parts[1]) == pgid and not parts[2].startswith("Z"):
+            live.append(int(parts[0]))
+    return live
+
+
+def group_alive(pgid: int) -> bool:
+    """True while process group `pgid` has a member that is not a zombie."""
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return bool(_live_members(pgid))
+    if sys.platform == "darwin":
+        # XNU's killpg1 skips zombies, so success means a live member answered.
+        return True
+    return bool(_live_members(pgid))
+
+
+def signal_process_group(pgid: int, sig: int) -> bool:
+    """Send `sig` to group `pgid`. False if the group has no live member left.
+
+    XNU answers EPERM for a group that holds only zombies; a sandbox that denies signals also
+    answers EPERM while members are alive. Listing the group tells the two apart.
+    """
+    if not pgid or pgid <= 0:
+        raise ValueError(f"invalid process group {pgid!r}")
+    try:
+        os.killpg(pgid, sig)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        try:
+            live = _live_members(pgid)
+        except HarnessSignalError as listing:
+            raise HarnessSignalError(f"cannot signal process group {pgid} (EPERM) and {listing}") from None
+        if live:
+            raise HarnessSignalError(f"cannot signal process group {pgid} (EPERM; live members {live})") from None
+        return False
+
+
+# -- signals and process exit -----------------------------------------------------------------
+
+_harnesses: set[ProcessHarness] = set()
 _handlers_installed = False
+_previous_handlers: dict[int, Any] = {}
+_spawn_depth = 0
+_deferred_signals: list[int] = []
 
 
-def _emergency_kill_all() -> None:
-    for harness in list(_active_harnesses):
-        harness._kill_all_sync()
+def _kill_owned_groups() -> None:
+    for harness in list(_harnesses):
+        for child in list(harness.children):
+            if not child.gone:
+                try:
+                    os.killpg(child.pgid, signal.SIGKILL)
+                except OSError:
+                    pass
 
 
-def _install_process_handlers() -> None:
+def _on_signal(signum: int, frame: Any) -> None:
+    if _spawn_depth:
+        _deferred_signals.append(signum)
+        return
+    _kill_owned_groups()
+    previous = _previous_handlers.get(signum)
+    if callable(previous) and previous is not signal.default_int_handler:
+        previous(signum, frame)
+        return
+    raise SystemExit(128 + signum)
+
+
+@contextlib.contextmanager
+def _signals_deferred() -> Iterator[None]:
+    global _spawn_depth
+    _spawn_depth += 1
+    try:
+        yield
+    finally:
+        _spawn_depth -= 1
+        if not _spawn_depth and _deferred_signals:
+            signum = _deferred_signals[0]
+            _deferred_signals.clear()
+            _on_signal(signum, None)
+
+
+def _install_handlers() -> None:
     global _handlers_installed
     if _handlers_installed:
         return
     _handlers_installed = True
-    atexit.register(_emergency_kill_all)
+    atexit.register(_kill_owned_groups)
+    if threading.current_thread() is not threading.main_thread():
+        return
+    for sig in TERMINATING_SIGNALS:
+        previous = signal.getsignal(sig)
+        if previous is signal.SIG_IGN:
+            continue
+        _previous_handlers[sig] = previous
+        signal.signal(sig, _on_signal)
 
-    def _make_handler(exit_code: int):
-        def _handler(_signum: int, _frame: Any) -> None:
-            _emergency_kill_all()
-            raise SystemExit(exit_code)
 
-        return _handler
+# -- owned processes ----------------------------------------------------------------------------
 
-    for sig, code in ((signal.SIGINT, 130), (signal.SIGTERM, 143)):
-        try:
-            signal.signal(sig, _make_handler(code))
-        except (OSError, ValueError):
-            # Ignore when not on the main thread.
-            pass
+
+class _Capture:
+    """Text capture of one stream, keeping at most `limit` trailing bytes."""
+
+    def __init__(self, limit: int | None) -> None:
+        self.limit = limit
+        self.data = bytearray()
+        self.eof = False
+
+    def append(self, chunk: bytes) -> None:
+        self.data += chunk
+        if self.limit is not None and len(self.data) > self.limit:
+            del self.data[: len(self.data) - self.limit]
 
 
 class ManagedProcess:
-    """A child process owned by a ProcessHarness, spawned in its own process group."""
+    """A child owned by a ProcessHarness, leading its own process group."""
 
     def __init__(
         self,
@@ -185,257 +307,373 @@ class ManagedProcess:
         stdin: Any = subprocess.DEVNULL,
         stdout: Any = subprocess.PIPE,
         stderr: Any = subprocess.PIPE,
-        stderr_log_path: str | Path | None = None,
         stdout_log_path: str | Path | None = None,
+        stderr_log_path: str | Path | None = None,
+        stdout_limit: int | None = None,
+        stderr_limit: int | None = None,
     ) -> None:
         self.harness = harness
         self.label = label
         self.argv = [str(a) for a in argv]
-        self._owned_files: list[Any] = []
-        self.stderr_log_path = Path(stderr_log_path) if stderr_log_path is not None else None
         self.stdout_log_path = Path(stdout_log_path) if stdout_log_path is not None else None
-        self._buffer = bytearray()
-
+        self.stderr_log_path = Path(stderr_log_path) if stderr_log_path is not None else None
+        self.gone = False
+        self._files: list[Any] = []
+        self._cond = threading.Condition()
+        self._lines: collections.deque[bytes] = collections.deque()
+        self._partial = bytearray()
+        self._out = _Capture(stdout_limit)
+        self._err = _Capture(stderr_limit)
+        self._reader: threading.Thread | None = None
+        self._wake: tuple[int, int] | None = None
         if self.stdout_log_path is not None:
-            f = self.stdout_log_path.open("wb")
-            self._owned_files.append(f)
-            stdout = f
+            stdout = self._own(self.stdout_log_path.open("wb"))
         if self.stderr_log_path is not None:
-            f = self.stderr_log_path.open("wb")
-            self._owned_files.append(f)
-            stderr = f
-
-        popen_kwargs: dict[str, Any] = {
-            "cwd": str(cwd) if cwd is not None else None,
-            "env": env,
-            "stdin": stdin,
-            "stdout": stdout,
-            "stderr": stderr,
-        }
-        if IS_WIN:
-            popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-        else:
-            popen_kwargs["start_new_session"] = True
-
+            stderr = self._own(self.stderr_log_path.open("wb"))
         try:
-            self.process = subprocess.Popen(self.argv, **popen_kwargs)
+            self.process = subprocess.Popen(
+                self.argv, cwd=cwd, env=env, stdin=stdin, stdout=stdout, stderr=stderr,
+                start_new_session=True,
+            )
         except BaseException:
-            self._close_owned_files()
+            self._close_files()
             raise
-        self.pid = self.process.pid
+        self.pid = self.pgid = self.process.pid
+        harness._register(self)
+        self._out.eof = self.process.stdout is None
+        self._err.eof = self.process.stderr is None
+        if self.process.stdout is not None or self.process.stderr is not None:
+            self._wake = os.pipe()
+            self._reader = threading.Thread(target=self._pump, name=f"proc_harness {label}", daemon=True)
+            self._reader.start()
 
-    def _close_owned_files(self) -> None:
-        for f in self._owned_files:
-            try:
-                if not f.closed:
-                    f.close()
-            except OSError:
-                pass
-        self._owned_files.clear()
+    def _own(self, handle: Any) -> Any:
+        self._files.append(handle)
+        return handle
 
-    def _close_pipes(self) -> None:
-        for stream in (self.process.stdin, self.process.stdout, self.process.stderr):
-            if stream is not None:
-                try:
-                    stream.close()
-                except OSError:
-                    pass
+    def _close_files(self) -> None:
+        for handle in self._files:
+            with contextlib.suppress(OSError):
+                handle.close()
+        self._files.clear()
 
-    def poll(self) -> int | None:
-        return self.process.poll()
+    def _pump(self) -> None:
+        assert self._wake is not None
+        streams = {}
+        with selectors.DefaultSelector() as selector:
+            for stream, capture in ((self.process.stdout, self._out), (self.process.stderr, self._err)):
+                if stream is not None:
+                    streams[stream.fileno()] = capture
+                    selector.register(stream.fileno(), selectors.EVENT_READ)
+            selector.register(self._wake[0], selectors.EVENT_READ)
+            while streams:
+                for key, _ in selector.select():
+                    if key.fd == self._wake[0]:
+                        return
+                    try:
+                        chunk = os.read(key.fd, 65536)
+                    except OSError:
+                        chunk = b""
+                    capture = streams[key.fd]
+                    with self._cond:
+                        if not chunk:
+                            capture.eof = True
+                            selector.unregister(key.fd)
+                            del streams[key.fd]
+                        else:
+                            capture.append(chunk)
+                            if capture is self._out:
+                                self._split_lines(chunk)
+                        self._cond.notify_all()
+
+    def _split_lines(self, chunk: bytes) -> None:
+        self._partial += chunk
+        while (at := self._partial.find(b"\n")) >= 0:
+            line = bytes(self._partial[:at])
+            del self._partial[: at + 1]
+            self._lines.append(line[:-1] if line.endswith(b"\r") else line)
+
+    # -- observation ------------------------------------------------------------------------
 
     @property
     def returncode(self) -> int | None:
         return self.process.returncode
 
-    def read_stderr_log(self) -> str:
-        if self.stderr_log_path is not None and self.stderr_log_path.is_file():
-            return self.stderr_log_path.read_text(errors="replace")
-        return ""
+    def poll(self) -> int | None:
+        return self.process.poll()
+
+    @property
+    def out_bytes(self) -> bytes:
+        with self._cond:
+            return bytes(self._out.data)
+
+    @property
+    def err_bytes(self) -> bytes:
+        with self._cond:
+            return bytes(self._err.data)
+
+    @property
+    def out(self) -> str:
+        return self.out_bytes.decode("utf-8", "replace")
+
+    @property
+    def err(self) -> str:
+        return self.err_bytes.decode("utf-8", "replace")
 
     def read_stdout_log(self) -> str:
-        if self.stdout_log_path is not None and self.stdout_log_path.is_file():
-            return self.stdout_log_path.read_text(errors="replace")
-        return ""
+        path = self.stdout_log_path
+        return path.read_text(errors="replace") if path is not None and path.is_file() else ""
 
-    def read_line(self, operation: str, timeout_s: float) -> str | None:
-        """Read one newline-terminated UTF-8 line from stdout with a deadline.
+    def read_stderr_log(self) -> str:
+        path = self.stderr_log_path
+        return path.read_text(errors="replace") if path is not None and path.is_file() else ""
 
-        Uses raw os.read + select so buffered reads never hide already-received lines.
-        Returns None on EOF.
-        """
-        deadline = Deadline(operation, timeout_s)
+    def tail(self, limit: int = 2000) -> str:
+        out = self.out or self.read_stdout_log()
+        err = self.err or self.read_stderr_log()
+        return f"--- {self.label} stdout ---\n{out[-limit:]}\n--- {self.label} stderr ---\n{err[-limit:]}"
+
+    # -- waits --------------------------------------------------------------------------------
+
+    def read_line_bytes(self, operation: str, budget: float | Deadline) -> bytes | None:
+        """The next newline-terminated stdout line without its newline; None at EOF."""
+        deadline = Deadline.of(operation, budget)
         if self.process.stdout is None:
             raise RuntimeError(f"{self.label} has no piped stdout for {operation}")
-        fd = self.process.stdout.fileno()
-        while True:
-            if b"\n" in self._buffer:
-                raw, _, self._buffer = self._buffer.partition(b"\n")
-                return raw.decode("utf-8", "replace").rstrip("\r")
-            remaining = deadline.remaining()
-            if remaining <= 0:
-                raise HarnessTimeoutError(operation, timeout_s, self.read_stderr_log()[-2000:])
-            ready, _, _ = select.select([fd], [], [], remaining)
-            if not ready:
-                continue
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                if self._buffer:
-                    raw = bytes(self._buffer)
-                    self._buffer.clear()
-                    return raw.decode("utf-8", "replace").rstrip("\r")
-                return None
-            self._buffer.extend(chunk)
+        with self._cond:
+            while True:
+                if deadline.expired():
+                    raise deadline.error(operation, self.tail())
+                if self._lines:
+                    return self._lines.popleft()
+                if self._out.eof:
+                    return None
+                self._cond.wait(deadline.remaining())
+
+    def read_line(self, operation: str, budget: float | Deadline, *, errors: str = "strict") -> str | None:
+        raw = self.read_line_bytes(operation, budget)
+        return None if raw is None else raw.decode("utf-8", errors)
+
+    def stdout_remainder(self) -> bytes | None:
+        """Bytes after the last newline once stdout reached EOF; None while it is still open."""
+        with self._cond:
+            return bytes(self._partial) if self._out.eof else None
+
+    def wait_for_output(
+        self, operation: str, pattern: str | re.Pattern[str], budget: float | Deadline, *, stream: str = "err"
+    ) -> re.Match[str]:
+        """Wait until the captured text of `stream` ("out" or "err") matches `pattern`."""
+        compiled = re.compile(pattern, re.MULTILINE) if isinstance(pattern, str) else pattern
+        capture = self._out if stream == "out" else self._err
+        deadline = Deadline.of(operation, budget)
+        with self._cond:
+            while True:
+                if deadline.expired():
+                    raise deadline.error(operation, self.tail())
+                match = compiled.search(capture.data.decode("utf-8", "replace"))
+                if match:
+                    return match
+                if capture.eof and self.process.poll() is not None:
+                    raise RuntimeError(
+                        f"{self.label} exited with {self.process.returncode} during {operation}\n{self.tail()}"
+                    )
+                self._cond.wait(min(POLL_S * 5, deadline.remaining()))
 
     def wait_for_log_match(
         self,
         operation: str,
         pattern: str | re.Pattern[str],
-        timeout_s: float,
+        budget: float | Deadline,
         *,
-        log_path: Path | None = None,
+        log_path: str | Path | None = None,
         interval: float = 0.01,
     ) -> re.Match[str]:
+        """Wait until a log file written by the child matches `pattern`."""
         compiled = re.compile(pattern, re.MULTILINE) if isinstance(pattern, str) else pattern
-        target = log_path or self.stderr_log_path or self.stdout_log_path
+        target = Path(log_path) if log_path is not None else self.stderr_log_path or self.stdout_log_path
         if target is None:
-            raise RuntimeError(f"{self.label} has no log_path for {operation}")
+            raise RuntimeError(f"{self.label} has no log file for {operation}")
 
-        def _check() -> re.Match[str] | None:
-            text = target.read_text(errors="replace") if target.is_file() else ""
-            match = compiled.search(text)
-            if match:
-                return match
-            if self.process.poll() is not None:
+        def text() -> str:
+            return target.read_text(errors="replace") if target.is_file() else ""
+
+        def check(_deadline: Deadline) -> re.Match[str] | None:
+            match = compiled.search(text())
+            if match is None and self.process.poll() is not None:
                 raise RuntimeError(
-                    f"{self.label} exited with {self.process.returncode} during {operation}:\n{text[-4000:]}"
+                    f"{self.label} exited with {self.process.returncode} during {operation}:\n{text()[-4000:]}"
                 )
-            return None
+            return match
 
-        return wait_until(
-            operation,
-            timeout_s,
-            _check,
-            interval=interval,
-            on_timeout=lambda: target.read_text(errors="replace")[-4000:] if target.is_file() else "",
-        )
+        return wait_until(operation, budget, check, interval=interval, on_timeout=lambda: text()[-4000:])
 
-    def wait_for_exit(self, operation: str, timeout_s: float) -> int:
-        _maybe_inject_timeout(operation, timeout_s)
+    def wait_for_exit(self, operation: str, budget: float | Deadline) -> int:
+        """Wait for the leader to exit and its piped output to reach EOF; SIGKILL on timeout."""
+        deadline = Deadline.of(operation, budget)
         try:
-            code = self.process.wait(timeout=timeout_s)
-            self.harness._untrack(self)
-            return code
+            self.process.wait(timeout=deadline.remaining())
         except subprocess.TimeoutExpired:
-            self.kill()
-            raise HarnessTimeoutError(operation, timeout_s, self.read_stderr_log()[-2000:]) from None
+            self._kill_quietly()
+            raise deadline.error(operation, self.tail()) from None
+        with self._cond:
+            while not (self._out.eof and self._err.eof):
+                if deadline.expired():
+                    break
+                self._cond.wait(deadline.remaining())
+        if deadline.expired():
+            self._kill_quietly()
+            detail = f"{self.label} exited with {self.process.returncode}"
+            if not (self._out.eof and self._err.eof):
+                detail += " but another process still holds its output pipes open"
+            raise deadline.error(operation, f"{detail}\n{self.tail()}")
+        return self.process.returncode
 
-    def kill_sync(self, sig: int = signal.SIGKILL) -> None:
-        if IS_WIN:
-            if sig == signal.SIGKILL:
-                _kill_win_tree(self.pid)
-            else:
-                signal_process_group(self.pid, sig)
-            return
-        signal_process_group(self.pid, sig)
+    # -- signals and cleanup ----------------------------------------------------------------
 
-    def kill(self, sig: int = signal.SIGKILL) -> None:
-        self.kill_sync(sig)
+    def send_signal(self, sig: int) -> bool:
+        """Send `sig` to the whole group; False once the group has no live member."""
+        return False if self.gone else signal_process_group(self.pgid, sig)
+
+    def kill(self, sig: int = signal.SIGKILL, timeout_s: float = KILL_WAIT_S) -> int:
+        """Send `sig` to the group and wait (bounded) for the leader to exit."""
+        self.send_signal(sig)
         try:
-            self.process.wait(timeout=5.0)
+            return self.process.wait(timeout=timeout_s)
         except subprocess.TimeoutExpired:
-            if not IS_WIN:
-                signal_process_group(self.pid, signal.SIGKILL)
-            self.process.kill()
-            self.process.wait(timeout=5.0)
-        self._close_pipes()
-        self._close_owned_files()
-        self.harness._untrack(self)
+            raise HarnessCleanupError(
+                [f"{self.label} (pid {self.pid}) did not exit within {timeout_s:g} s of signal {sig}"]
+            ) from None
 
-    def terminate(self, grace_s: float = 3.0) -> None:
-        if self.process.poll() is None:
-            self.kill_sync(signal.SIGTERM)
-        elif not IS_WIN:
-            signal_process_group(self.pid, signal.SIGTERM)
+    def terminate(self, grace_s: float = GRACE_S) -> None:
+        """SIGTERM, grace, SIGKILL and pipe shutdown for this child alone; raises on failure."""
+        self.harness._stop([self], grace_s)
 
-        deadline = time.monotonic() + grace_s
-        while time.monotonic() < deadline:
-            self.process.poll()
-            if self.process.returncode is not None and (IS_WIN or not signal_process_group(self.pid, 0)):
-                self._close_pipes()
-                self._close_owned_files()
-                self.harness._untrack(self)
-                return
-            time.sleep(0.025)
-
-        self.kill(signal.SIGKILL)
-
-    def reap(self, grace_s: float = 1.0) -> None:
+    def reap(self, grace_s: float = GRACE_S) -> None:
         self.terminate(grace_s)
+
+    def _kill_quietly(self) -> None:
+        with contextlib.suppress(OSError):
+            self.send_signal(signal.SIGKILL)
+
+    def _check_gone(self) -> bool:
+        if not self.gone and self.process.poll() is not None and not group_alive(self.pgid):
+            self.gone = True
+        return self.gone
+
+    def _close_io(self, deadline: float) -> str | None:
+        """Wait for the reader to see EOF until `deadline`, then detach the pipes."""
+        problem = None
+        if self._reader is not None and self._wake is not None:
+            with self._cond:
+                while not (self._out.eof and self._err.eof):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        problem = (
+                            f"{self.label} (pid {self.pid}): its output pipes stayed open after the group "
+                            f"exited (held by a process outside the group); detached them"
+                        )
+                        break
+                    self._cond.wait(remaining)
+            os.write(self._wake[1], b"x")
+            self._reader.join(timeout=1.0)
+            for fd in self._wake:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+            self._wake = None
+        for stream in (self.process.stdin, self.process.stdout, self.process.stderr):
+            if stream is not None:
+                with contextlib.suppress(OSError):
+                    stream.close()
+        self._close_files()
+        return problem
 
 
 class ProcessHarness:
-    """Owns all child processes spawned through it and reaps them on any exit."""
+    """Owns every child spawned through it and reaps all of them on any exit path."""
 
     def __init__(self, name: str = "harness") -> None:
         self.name = name
         self.children: set[ManagedProcess] = set()
         self.cleanups: list[tuple[str, Callable[[], Any]]] = []
         self.spawn_count = 0
-        _install_process_handlers()
-        _active_harnesses.add(self)
+        _install_handlers()
+        _harnesses.add(self)
+
+    def _register(self, child: ManagedProcess) -> None:
+        self.children.add(child)
 
     def spawn(self, label: str, argv: list[str], **kwargs: Any) -> ManagedProcess:
-        child = ManagedProcess(self, label, argv, **kwargs)
-        self.children.add(child)
+        with _signals_deferred():
+            child = ManagedProcess(self, label, argv, **kwargs)
         self.spawn_count += 1
-
-        fault = _parse_fault_spec()
-        if fault is not None:
-            kind, target = fault
-            if kind == "fail_after_spawn" and (not target or target in label):
+        if _FAULT is not None:
+            kind, target = _FAULT
+            if kind == "fail_after_spawn" and target in label:
                 raise HarnessFaultError(kind, label)
-            if kind == "fail_after_n_spawns" and self.spawn_count == int(target):
+            if kind == "fail_after_n_spawns" and str(self.spawn_count) == target:
                 raise HarnessFaultError(kind, f"spawn #{self.spawn_count} ({label})")
         return child
 
     def on_cleanup(self, label: str, fn: Callable[[], Any]) -> None:
+        """Run `fn` before the children are stopped; `fn` must bound its own waits."""
         self.cleanups.append((label, fn))
 
-    def _untrack(self, child: ManagedProcess) -> None:
-        self.children.discard(child)
+    def _stop(self, children: list[ManagedProcess], grace_s: float) -> None:
+        problems: list[str] = []
+        refused: dict[ManagedProcess, str] = {}
+        live = [child for child in children if not child._check_gone()]
+        for sig, wait_s in ((signal.SIGTERM, grace_s), (signal.SIGKILL, KILL_WAIT_S)):
+            for child in live:
+                try:
+                    child.send_signal(sig)
+                except HarnessSignalError as exc:
+                    refused[child] = str(exc)
+            end = time.monotonic() + wait_s
+            while live:
+                live = [child for child in live if not child._check_gone()]
+                remaining = end - time.monotonic()
+                if not live or remaining <= 0:
+                    break
+                time.sleep(min(POLL_S, remaining))
+        for child in live:
+            problems.append(
+                refused.get(child)
+                or f"{child.label} (group {child.pgid}) still has live members after SIGKILL"
+            )
+        pipes_end = time.monotonic() + PIPE_WAIT_S
+        for child in children:
+            problem = child._close_io(pipes_end)
+            if problem:
+                problems.append(problem)
+            if child.gone:
+                self.children.discard(child)
+        if problems:
+            raise HarnessCleanupError(problems)
 
-    def _kill_all_sync(self) -> None:
-        for child in list(self.children):
-            try:
-                child.kill_sync(signal.SIGKILL)
-            except OSError:
-                pass
-
-    def reap_all(self, *, grace_s: float = 2.0) -> None:
-        errors: list[BaseException] = []
-        for _label, fn in reversed(self.cleanups):
+    def reap_all(self, *, grace_s: float = GRACE_S) -> None:
+        problems: list[str] = []
+        for label, fn in reversed(self.cleanups):
             try:
                 fn()
-            except BaseException as exc:
-                errors.append(exc)
+            except Exception as exc:
+                problems.append(f"cleanup {label}: {type(exc).__name__}: {exc}")
         self.cleanups.clear()
-
-        for child in list(self.children):
-            try:
-                child.terminate(grace_s=grace_s)
-            except BaseException as exc:
-                errors.append(exc)
-        _active_harnesses.discard(self)
-        if errors:
-            raise errors[0]
+        try:
+            self._stop(list(self.children), grace_s)
+        except HarnessCleanupError as exc:
+            problems.extend(exc.problems)
+        if not self.children:
+            _harnesses.discard(self)
+        if problems:
+            raise HarnessCleanupError(problems)
 
     def __enter__(self) -> ProcessHarness:
         return self
 
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+    def __exit__(self, exc_type: Any, exc: BaseException | None, tb: Any) -> None:
         try:
             self.reap_all()
-        except BaseException:
-            if exc_type is None:
+        except HarnessCleanupError as cleanup:
+            if exc is None:
                 raise
+            exc.add_note(str(cleanup))

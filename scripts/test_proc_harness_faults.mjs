@@ -123,3 +123,48 @@ for (const [args, files, fault, expected] of [
     await exerciseFault(args, fault, expected);
   });
 }
+
+// -- line protocol of the B3 verifier (review findings B1 and B2) ---------------------------------
+
+const { Markers, McpStdio, Proxy } = await import("../clients/tsx/verify_b3_e2e.mjs");
+const { withHarness } = await import("./proc_harness.mjs");
+
+/** A verifier object whose child is `source` run by Node instead of the real program. */
+function fake(cls, harness, source) {
+  const managed = harness.spawn("fake", process.execPath, ["-e", source], { stdio: ["pipe", "pipe", "pipe"] });
+  return Object.assign(Object.create(cls.prototype), { managed, process: managed.process, nextId: 1 });
+}
+
+test("B1: the drop proxy port is taken from its first line only", async () => {
+  await withHarness("b1-proxy", async (harness) => {
+    const late = fake(Proxy, harness, `console.log("unexpected"); console.log("drop_proxy listening on http://127.0.0.1:34015")`);
+    await assert.rejects(late.start(), /did not report its port on its first line: "unexpected"/);
+    const first = fake(Proxy, harness, `console.log("drop_proxy listening on http://127.0.0.1:34015")`);
+    assert.equal((await first.start()).port, 34015);
+  });
+});
+
+test("B1: an MCP reply needs its newline and valid UTF-8", async () => {
+  await withHarness("b1-mcp", async (harness) => {
+    const truncated = fake(McpStdio, harness, `process.stdout.write('{"jsonrpc":"2.0","id":3,"result":{}}')`);
+    await assert.rejects(truncated.result(3), /the STDIO agent closed before answering 3/);
+    const invalid = fake(McpStdio, harness, `process.stdout.write(Buffer.concat([Buffer.from('{"id":3,"result":{"x":"'), Buffer.from([0xff]), Buffer.from('"}}\\n')]))`);
+    await assert.rejects(invalid.result(3), TypeError);
+  });
+});
+
+test("B1: a host marker without its newline at EOF is not a marker", async () => {
+  await withHarness("b1-marker", async (harness) => {
+    const host = fake(Markers, harness, `process.stdout.write('B3_PASS {"bundle_errors":0}')`);
+    await assert.rejects(new Markers(host.managed).next(5_000), /the host exited/);
+  });
+});
+
+test("B2: unrelated host lines cannot extend the marker deadline", async () => {
+  await withHarness("b2-noise", async (harness) => {
+    const host = fake(Markers, harness, `setInterval(() => console.log("noise"), 1); setTimeout(() => console.log("B3_PASS {}"), 400)`);
+    const started = performance.now();
+    await assert.rejects(new Markers(host.managed).next(100), /macOS host marker timed out after 100 ms/);
+    assert.ok(performance.now() - started < 350, `next(100) took ${performance.now() - started} ms`);
+  });
+});
