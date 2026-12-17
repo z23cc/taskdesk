@@ -4,10 +4,9 @@ A shared task desk for people and local agents. Edit tasks in the macOS app and
 let an agent read or update the same SQLite database through MCP. REST and a
 Server-Sent Events (SSE) change feed are available to other local clients.
 
-**macOS Tier 1 Preview** includes the native desktop and local server. A
-[TSX client](#the-tsx-client) runs one `TaskDeskSlice.tsx` on macOS and in the
-browser against the same server. It is built from source and is not part of the
-preview package. **Windows is Tier 2**, planned for later.
+**macOS Tier 1 Preview** packages the [TSX client](#the-tsx-client) and the local
+server. The same `TaskDeskSlice.tsx` runs on macOS and in the browser against
+that server. **Windows is Tier 2**, planned for later.
 
 ## Get started in three minutes
 
@@ -245,7 +244,9 @@ An interactive launch is wrapped as `_build/macos/TaskDesk.app`
 (`dev.z23cc.taskdesk`) and ad-hoc signed, so the bundle keeps one code identity
 across rebuilds and the keychain and accessibility grants a tester gives it
 survive; `--smoke` runs the bare binary. The client takes `--url`, `--db`,
-`--server-bin`, `--token` (default `human-alice`) and `--smoke`.
+`--server-bin`, `--token` (default `human-alice`), and `--bundle` (the path to
+`app.bundle.js`). Use `--smoke` for the headless check and add `--harness` to
+enable the cross-process scenarios driven by `verify_desktop_e2e.py`.
 
 `run.sh` runs the app as a background child and traps `EXIT INT TERM HUP`, so a
 Ctrl-C or a `kill` takes the server down with it. `exec`ing the app, or running
