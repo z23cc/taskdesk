@@ -708,8 +708,9 @@ def check_sigterm_takes_everything_down():
             started = time.monotonic()
             code = run_proc.wait_for_exit("run.sh SIGTERM exit", 30)
             elapsed = time.monotonic() - started
+            # Checked before the harness reaps the group: run.sh itself must take the server down.
+            leaked = server_pids() - before
     assert code == 143, f"run.sh exited {code}, not 143 (SIGTERM)"
-    leaked = server_pids() - before
     assert not leaked, f"SIGTERM left servers behind: {sorted(leaked)}"
     return (
         f"11. SIGTERM brought run.sh down in {elapsed:.2f}s with exit 143 and no "

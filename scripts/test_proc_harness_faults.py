@@ -169,6 +169,77 @@ class LineProtocolTests(unittest.TestCase):
             self.assertEqual(server_e2e.McpStdio(managed).result(2), {})
 
 
+FAKE_SERVER = "#!/bin/sh\nsleep 30\n"
+# run.sh stand-in: starts a server-named process, reports startup, exits 143 on SIGTERM; the
+# server is killed on the way out only when {stop} is "kill $SERVER".
+FAKE_RUN_SH = """#!/bin/bash
+"{server}" &
+SERVER=$!
+trap '{stop}; exit 143' TERM
+echo "TaskDesk on http://127.0.0.1:1"
+wait
+"""
+
+
+@unittest.skipUnless(os.name == "posix" and shutil.which("pgrep"), "requires POSIX and pgrep")
+class SigtermCheckTests(unittest.TestCase):
+    """Second review B-1: check 11 looks for a leaked server before the harness reaps the group,
+    otherwise the harness itself hides the leak."""
+
+    def run_check(self, stop):
+        directory = tempfile.TemporaryDirectory(prefix="taskdesk-check11-")
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        server = root / "build/taskdesk_server/cmd/main/main.exe"
+        server.parent.mkdir(parents=True)
+        server.write_text(FAKE_SERVER)
+        server.chmod(0o755)
+        (root / "scripts").mkdir()
+        (root / "scripts/run.sh").write_text(FAKE_RUN_SH.format(server=server, stop=stop))
+        original = desktop_e2e.ROOT
+        desktop_e2e.ROOT = root
+        try:
+            return desktop_e2e.check_sigterm_takes_everything_down()
+        finally:
+            desktop_e2e.ROOT = original
+            subprocess.run(["pkill", "-f", str(server)], capture_output=True, timeout=5)
+
+    def test_a_server_left_behind_fails_the_check(self):
+        with self.assertRaisesRegex(AssertionError, "SIGTERM left servers behind"):
+            self.run_check(":")
+
+    def test_a_server_taken_down_passes(self):
+        self.assertIn("exit 143", self.run_check('kill "$SERVER"'))
+
+
+# Calls that change process state; inside an assert, python -O would drop them.
+SIDE_EFFECTS = {
+    "kill", "terminate", "send_signal", "wait", "wait_for_exit", "wait_for_log_match", "reap_all",
+    "spawn", "start", "stop", "send", "result", "expect", "read_line", "read_line_bytes",
+    "request", "call",
+}
+
+
+class AssertSideEffectTests(unittest.TestCase):
+    """Second review B-4: no verifier assert may carry an action."""
+
+    def test_verifier_asserts_only_read(self):
+        import ast
+
+        offenders = []
+        for name in ("verify_e2e.py", "verify_desktop_e2e.py"):
+            tree = ast.parse((ROOT / "scripts" / name).read_text(), name)
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Assert):
+                    continue
+                for call in ast.walk(node.test):
+                    if isinstance(call, ast.Call):
+                        callee = call.func.attr if isinstance(call.func, ast.Attribute) else getattr(call.func, "id", "")
+                        if callee in SIDE_EFFECTS:
+                            offenders.append(f"{name}:{node.lineno}: {callee}()")
+        self.assertEqual(offenders, [])
+
+
 class ConsistencyTests(unittest.TestCase):
     def test_sibling_python_harness_matches(self):
         sibling = ROOT.parent / "nativebit"
@@ -211,10 +282,10 @@ class PreMergeCheckTests(unittest.TestCase):
     def git(self, root, *args):
         subprocess.run(["git", *args], cwd=root, check=True, capture_output=True, timeout=30)
 
-    def check(self, root, *args):
+    def check(self, root, *args, env=None):
         result = subprocess.run(
             ["/bin/bash", "scripts/pre_merge_check.sh", "--module", "server", *args],
-            cwd=root, env=clean_environment(), capture_output=True, text=True, timeout=120,
+            cwd=root, env=env or clean_environment(), capture_output=True, text=True, timeout=120,
         )
         return result, result.stdout + result.stderr
 
@@ -237,6 +308,35 @@ class PreMergeCheckTests(unittest.TestCase):
         self.assertIn(relative, result.stderr)
         self.assertNotIn("[2/4]", output)
         self.assertNotEqual(path.read_bytes(), unformatted)
+        # Second review B-3: the first run formatted the file but nobody staged it; running again
+        # must still fail, because the index is what gets committed.
+        result, output = self.check(root)
+        self.assertEqual(result.returncode, 1, output)
+        self.assertIn("formatter inputs differ from the index", result.stderr)
+        self.assertIn(relative, result.stderr)
+        self.assertNotIn("[2/4]", output)
+
+    def test_r2_write_to_a_symlinked_sibling_is_caught(self):
+        # Second review P2: a moon.work member that is itself a symlink. A `moon` that writes to
+        # the sibling during `moon check` stands in for any step that might.
+        root, sibling = self.fixture()
+        real = sibling.with_name("sibling-real")
+        sibling.rename(real)
+        sibling.symlink_to(real, target_is_directory=True)
+        bin_dir = root.parent / "bin"
+        bin_dir.mkdir()
+        moon = bin_dir / "moon"
+        moon.write_text(
+            '#!/bin/sh\n'
+            f'[ "$1" = check ] && echo "// written" >> "{real / "dirty.mbt"}"\n'
+            f'exec "{shutil.which("moon")}" "$@"\n'
+        )
+        moon.chmod(0o755)
+        env = {**clean_environment(), "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
+        result, output = self.check(root, env=env)
+        self.assertEqual(result.returncode, 1, output)
+        self.assertIn("FAIL: the check wrote to a sibling checkout", result.stderr)
+        self.assertIn("dirty.mbt", result.stderr)
 
     def test_unformatted_source_is_blocked(self):
         self.assert_blocked("server/lib.mbt", UNFORMATTED_SOURCE)

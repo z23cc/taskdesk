@@ -13,7 +13,7 @@
 // external MCP agent. Nothing here talks to the network beyond 127.0.0.1.
 
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, existsSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -498,7 +498,9 @@ async function main() {
 
 export { Http, Markers, McpStdio, Proxy };
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// Real paths on both sides: run through a symlink or /var (-> /private/var on macOS), a lexical
+// comparison would skip main() and exit 0.
+if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
   main().catch((error) => {
     console.error(`B3 E2E FAILED: ${error?.stack ?? error}`);
     process.exit(1);

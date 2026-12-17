@@ -46,7 +46,8 @@ def launch(db, mode, env, *args):
             yield managed, log_path
             if stdio:
                 process.stdin.close()
-                assert managed.wait_for_exit("server --stdio exit", TIMEOUT) == 0, process.returncode
+                code = managed.wait_for_exit("server --stdio exit", TIMEOUT)
+                assert code == 0, code
             elif process.returncode is None:
                 process.terminate()
                 code = managed.wait_for_exit("server --http exit", TIMEOUT)
@@ -446,7 +447,8 @@ def run_suite(db, env):
             )
 
         assert_no_plaintext(db, secret.encode())
-        assert http.kill() == -signal.SIGKILL
+        code = http.kill(timeout_s=TIMEOUT)
+        assert code == -signal.SIGKILL, code
 
     with launch(db, "--http", env, "--addr", "127.0.0.1:0") as (http, log):
         port = bound_port(http.process, log)

@@ -7,28 +7,39 @@ Node twin with the same structure and names. The module keeps these invariants:
    `spawn` returns; SIGINT/SIGTERM/SIGHUP arriving between fork and registration are deferred
    until registration is done. A child is released only once its group has no live member
    (zombies awaiting their parent do not count), never merely because the leader exited.
+   Harnesses are created and spawn on the main thread only, where the signal handlers run. Once
+   `reap_all` starts, the harness refuses new children and cleanups.
 2. Every wait takes a budget in seconds or a shared `Deadline`, uses only the time left on it,
    checks it before reporting success and never extends it.
 3. Cleanup is bounded: SIGTERM to each group, a grace period of real sleeps, SIGKILL, a bounded
    wait for the output pipes to close, then the pipes are detached and the failure is raised.
-4. SIGINT, SIGTERM and SIGHUP kill every owned group and exit with 128 + signal number; normal
-   and abnormal interpreter exit kill whatever is still owned.
+4. SIGINT, SIGTERM and SIGHUP kill every owned group and exit with 128 + signal number, even
+   when the script had its own handler; normal and abnormal interpreter exit kill whatever is
+   still owned.
 5. Lines are bytes up to a newline. Bytes left without a newline at EOF are not a line; read them
    with `stdout_remainder()`. Callers choose how to decode.
 6. EPERM from killpg means "group empty" only when listing the group finds no live member;
-   otherwise it is raised as `HarnessSignalError`.
+   otherwise it is raised as `HarnessSignalError`. A listing that cannot read a process (other
+   than one that is gone) is an error, and one group failing to probe never stops the others.
 7. POSIX only: importing on Windows fails.
 8. Fault injection (NB_HARNESS_FAULT) is off unless the variable is set.
 9. Piped stdout/stderr are always drained by a reader thread, so a child never blocks on a full
    pipe nobody reads; `stdout_limit`/`stderr_limit` keep only the tail of the text captures.
+   Cleanup discards stdin bytes a full pipe cannot take instead of blocking on them.
+
+Runs on Python 3.9 and later.
 """
 
 from __future__ import annotations
 
+import os
+
+if os.name != "posix":
+    raise ImportError("proc_harness supports POSIX hosts only (macOS and Linux)")
+
 import atexit
 import collections
 import contextlib
-import os
 import re
 import selectors
 import signal
@@ -39,9 +50,6 @@ import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
-
-if os.name != "posix":
-    raise ImportError("proc_harness supports POSIX hosts only (macOS and Linux)")
 
 GRACE_S = 2.0
 KILL_WAIT_S = 2.0
@@ -151,14 +159,21 @@ def _live_members(pgid: int) -> list[int]:
     """PIDs in process group `pgid` that are not zombies; raises if the group cannot be read."""
     live = []
     if sys.platform.startswith("linux"):
-        for entry in os.listdir("/proc"):
+        try:
+            entries = os.listdir("/proc")
+        except OSError as exc:
+            raise HarnessSignalError(f"cannot list process group {pgid}: {exc}") from None
+        for entry in entries:
             if not entry.isdigit():
                 continue
             try:
                 with open(f"/proc/{entry}/stat", "rb") as handle:
                     stat = handle.read()
-            except OSError:
+            except (FileNotFoundError, ProcessLookupError):
                 continue
+            except OSError as exc:
+                # Only a process that is gone may be skipped; anything else could hide a live member.
+                raise HarnessSignalError(f"cannot list process group {pgid}: {exc}") from None
             # The command name may contain spaces and parentheses; fields resume after the last ')'.
             fields = stat[stat.rfind(b")") + 2 :].split()
             if int(fields[2]) == pgid and fields[0] not in (b"Z", b"X"):
@@ -219,7 +234,6 @@ def signal_process_group(pgid: int, sig: int) -> bool:
 
 _harnesses: set[ProcessHarness] = set()
 _handlers_installed = False
-_previous_handlers: dict[int, Any] = {}
 _spawn_depth = 0
 _deferred_signals: list[int] = []
 
@@ -238,11 +252,9 @@ def _on_signal(signum: int, frame: Any) -> None:
     if _spawn_depth:
         _deferred_signals.append(signum)
         return
+    # Exits even when the script had its own handler: the owned groups are already dead, so
+    # carrying on would only report results from killed children.
     _kill_owned_groups()
-    previous = _previous_handlers.get(signum)
-    if callable(previous) and previous is not signal.default_int_handler:
-        previous(signum, frame)
-        return
     raise SystemExit(128 + signum)
 
 
@@ -260,20 +272,29 @@ def _signals_deferred() -> Iterator[None]:
             _on_signal(signum, None)
 
 
+def _require_main_thread(what: str) -> None:
+    # Python runs signal handlers on the main thread only, so a harness elsewhere could not defer
+    # a signal during spawn nor exit the process.
+    if threading.current_thread() is not threading.main_thread():
+        raise RuntimeError(f"proc_harness: {what} must run on the main thread")
+
+
 def _install_handlers() -> None:
     global _handlers_installed
     if _handlers_installed:
         return
-    _handlers_installed = True
     atexit.register(_kill_owned_groups)
-    if threading.current_thread() is not threading.main_thread():
-        return
     for sig in TERMINATING_SIGNALS:
-        previous = signal.getsignal(sig)
-        if previous is signal.SIG_IGN:
-            continue
-        _previous_handlers[sig] = previous
-        signal.signal(sig, _on_signal)
+        if signal.getsignal(sig) is not signal.SIG_IGN:
+            signal.signal(sig, _on_signal)
+    _handlers_installed = True
+
+
+def _add_note(exc: BaseException, note: str) -> None:
+    if hasattr(exc, "add_note"):
+        exc.add_note(note)
+    else:  # Python < 3.11: keep the primary error and print the note beside it.
+        print(note, file=sys.stderr)
 
 
 # -- owned processes ----------------------------------------------------------------------------
@@ -580,9 +601,15 @@ class ManagedProcess:
                 with contextlib.suppress(OSError):
                     os.close(fd)
             self._wake = None
-        for stream in (self.process.stdin, self.process.stdout, self.process.stderr):
+        stdin = self.process.stdin
+        if stdin is not None and not stdin.closed:
+            # A process outside the group may hold the read end without reading: closing must not
+            # block on flushing bytes the full pipe cannot take, so they are dropped.
+            with contextlib.suppress(OSError, ValueError):
+                os.set_blocking(stdin.fileno(), False)
+        for stream in (stdin, self.process.stdout, self.process.stderr):
             if stream is not None:
-                with contextlib.suppress(OSError):
+                with contextlib.suppress(OSError, ValueError):
                     stream.close()
         self._close_files()
         return problem
@@ -596,13 +623,21 @@ class ProcessHarness:
         self.children: set[ManagedProcess] = set()
         self.cleanups: list[tuple[str, Callable[[], Any]]] = []
         self.spawn_count = 0
+        self.closed = False
+        _require_main_thread("creating a ProcessHarness")
         _install_handlers()
         _harnesses.add(self)
 
     def _register(self, child: ManagedProcess) -> None:
         self.children.add(child)
 
+    def _check_open(self, what: str) -> None:
+        if self.closed:
+            raise RuntimeError(f"{self.name}: {what} after cleanup started")
+
     def spawn(self, label: str, argv: list[str], **kwargs: Any) -> ManagedProcess:
+        _require_main_thread(f"spawn of {label}")
+        self._check_open(f"spawn of {label}")
         with _signals_deferred():
             child = ManagedProcess(self, label, argv, **kwargs)
         self.spawn_count += 1
@@ -616,12 +651,22 @@ class ProcessHarness:
 
     def on_cleanup(self, label: str, fn: Callable[[], Any]) -> None:
         """Run `fn` before the children are stopped; `fn` must bound its own waits."""
+        self._check_open(f"on_cleanup({label})")
         self.cleanups.append((label, fn))
 
     def _stop(self, children: list[ManagedProcess], grace_s: float) -> None:
         problems: list[str] = []
         refused: dict[ManagedProcess, str] = {}
-        live = [child for child in children if not child._check_gone()]
+
+        # A group that cannot be probed stays live and is reported; it never stops the others.
+        def gone(child: ManagedProcess) -> bool:
+            try:
+                return child._check_gone()
+            except HarnessSignalError as exc:
+                refused[child] = str(exc)
+                return False
+
+        live = [child for child in children if not gone(child)]
         for sig, wait_s in ((signal.SIGTERM, grace_s), (signal.SIGKILL, KILL_WAIT_S)):
             for child in live:
                 try:
@@ -630,7 +675,7 @@ class ProcessHarness:
                     refused[child] = str(exc)
             end = time.monotonic() + wait_s
             while live:
-                live = [child for child in live if not child._check_gone()]
+                live = [child for child in live if not gone(child)]
                 remaining = end - time.monotonic()
                 if not live or remaining <= 0:
                     break
@@ -651,6 +696,7 @@ class ProcessHarness:
             raise HarnessCleanupError(problems)
 
     def reap_all(self, *, grace_s: float = GRACE_S) -> None:
+        self.closed = True
         problems: list[str] = []
         for label, fn in reversed(self.cleanups):
             try:
@@ -676,4 +722,4 @@ class ProcessHarness:
         except HarnessCleanupError as cleanup:
             if exc is None:
                 raise
-            exc.add_note(str(cleanup))
+            _add_note(exc, str(cleanup))

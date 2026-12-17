@@ -6,18 +6,20 @@
 // 1. Ownership is per process group. Every child starts its own group and is registered in the
 //    same tick as `spawn`, so no signal can arrive between the two. A child is released only once
 //    its group has no live member (zombies awaiting their parent do not count), never merely
-//    because the leader exited.
+//    because the leader exited. Once `reapAll` starts, the harness refuses new children and
+//    cleanups, so work that outlived its deadline cannot start unowned processes.
 // 2. Every wait takes a budget in milliseconds or a shared `Deadline`, uses only the time left on
 //    it, checks it before reporting success and never extends it. `withTimeout` takes a function,
 //    so the work starts inside the budget.
 // 3. Cleanup is bounded: SIGTERM to each group, a grace period of real sleeps, SIGKILL, a bounded
 //    wait for the output pipes to close, then the pipes are destroyed and the failure is thrown.
-// 4. SIGINT, SIGTERM and SIGHUP kill every owned group and exit with 128 + signal number; the
-//    `exit` event kills whatever is still owned.
+// 4. SIGINT, SIGTERM and SIGHUP kill every owned group and exit with 128 + signal number, even
+//    when the script listens for the signal too; the `exit` event kills whatever is still owned.
 // 5. Lines are bytes up to a newline. Bytes left without a newline at EOF are not a line; read
 //    them with `stdoutRemainder()`. `readLine` decodes strictly unless told otherwise.
 // 6. EPERM from kill(-pgid) means "group empty" only when listing the group finds no live member;
-//    otherwise it is thrown as `HarnessSignalError`.
+//    otherwise it is thrown as `HarnessSignalError`. A listing that cannot read a process (other
+//    than one that is gone) is an error, and one group failing to probe never stops the others.
 // 7. POSIX only: importing on Windows fails.
 // 8. Fault injection (NB_HARNESS_FAULT) is off unless the variable is set; whatever a callback
 //    throws, including null, is rethrown.
@@ -198,8 +200,10 @@ function liveMembers(pgid) {
       let stat;
       try {
         stat = readFileSync(`/proc/${entry}/stat`, "latin1");
-      } catch {
-        continue;
+      } catch (error) {
+        // Only a process that is gone may be skipped; anything else could hide a live member.
+        if (error.code === "ENOENT" || error.code === "ESRCH") continue;
+        throw new HarnessSignalError(`cannot list process group ${pgid}: /proc/${entry}/stat: ${error.code ?? error.message}`);
       }
       // The command name may contain spaces and parentheses; fields resume after the last ')'.
       const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
@@ -276,9 +280,10 @@ function killOwnedGroups() {
   }
 }
 
+// Exits even when the script has its own listener: the owned groups are already dead, so carrying
+// on would only report results from killed children.
 function onSignal(sig) {
   killOwnedGroups();
-  if (process.listenerCount(sig) > 1) return;
   process.exit(128 + osConstants.signals[sig]);
 }
 
@@ -302,7 +307,7 @@ class Capture {
 
   append(chunk) {
     this.text += this.decoder.write(chunk);
-    if (this.text.length > this.limit) this.text = this.text.slice(-this.limit);
+    if (this.text.length > this.limit) this.text = this.limit > 0 ? this.text.slice(-this.limit) : "";
   }
 }
 
@@ -576,6 +581,7 @@ export class ProcessHarness {
     this.children = new Set();
     this.cleanups = [];
     this.spawnCount = 0;
+    this.closed = false;
     installHandlers();
     harnesses.add(this);
   }
@@ -584,7 +590,13 @@ export class ProcessHarness {
     this.children.add(child);
   }
 
+  /** Throws once cleanup has started: work that outlived its deadline must not start processes. */
+  _checkOpen(what) {
+    if (this.closed) throw new Error(`${this.name}: ${what} after cleanup started`);
+  }
+
   spawn(label, command, argv, options = {}) {
+    this._checkOpen(`spawn of ${label}`);
     const child = new ManagedProcess(this, label, command, argv, options);
     this.spawnCount += 1;
     if (FAULT !== null) {
@@ -599,13 +611,23 @@ export class ProcessHarness {
 
   /** Run `fn` before the children are stopped, bounded by `timeoutMs`. */
   onCleanup(label, fn, { timeoutMs = 10_000 } = {}) {
+    this._checkOpen(`onCleanup(${label})`);
     this.cleanups.push({ label, fn, timeoutMs });
   }
 
   async _stop(children, graceMs) {
     const problems = [];
     const refused = new Map();
-    let live = children.filter((child) => !child._checkGone());
+    // A group that cannot be probed stays live and is reported; it never stops the others.
+    const gone = (child) => {
+      try {
+        return child._checkGone();
+      } catch (error) {
+        refused.set(child, error.message);
+        return false;
+      }
+    };
+    let live = children.filter((child) => !gone(child));
     for (const [sig, waitMs] of [["SIGTERM", graceMs], ["SIGKILL", KILL_WAIT_MS]]) {
       for (const child of live) {
         try {
@@ -616,7 +638,7 @@ export class ProcessHarness {
       }
       const end = performance.now() + waitMs;
       while (live.length) {
-        live = live.filter((child) => !child._checkGone());
+        live = live.filter((child) => !gone(child));
         const remaining = end - performance.now();
         if (!live.length || remaining <= 0) break;
         await sleep(Math.min(POLL_MS, remaining));
@@ -634,6 +656,7 @@ export class ProcessHarness {
   }
 
   async reapAll({ graceMs = GRACE_MS } = {}) {
+    this.closed = true;
     const problems = [];
     for (const { label, fn, timeoutMs } of this.cleanups.splice(0).reverse()) {
       try {

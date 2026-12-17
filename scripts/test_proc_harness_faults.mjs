@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { accessSync, constants, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { test } from "node:test";
@@ -167,4 +167,23 @@ test("B2: unrelated host lines cannot extend the marker deadline", async () => {
     await assert.rejects(new Markers(host.managed).next(100), /macOS host marker timed out after 100 ms/);
     assert.ok(performance.now() - started < 350, `next(100) took ${performance.now() - started} ms`);
   });
+});
+
+test("second review B-2: the B3 verifier runs main() when started through a symlink or /var", (t) => {
+  // tmpdir() is under /var on macOS, a symlink to /private/var; elsewhere the directory symlink
+  // alone exercises the same mismatch.
+  const directory = mkdtempSync(join(tmpdir(), "taskdesk-b3-entry-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const linkedRoot = join(directory, "taskdesk");
+  symlinkSync(root, linkedRoot, "dir");
+  const linkedFile = join(directory, "verify_b3_e2e.mjs");
+  symlinkSync(join(root, b3), linkedFile);
+  for (const entry of [join(linkedRoot, b3), linkedFile]) {
+    const result = spawnSync(process.execPath, [entry, "--skip-build", "--browser", "bogus"], {
+      encoding: "utf8",
+      timeout: 30_000,
+    });
+    assert.equal(result.status, 1, `${entry}: ${result.stdout}${result.stderr}`);
+    assert.match(result.stderr, /--browser must be chrome, webkit or all/);
+  }
 });
