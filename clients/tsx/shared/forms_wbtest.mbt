@@ -366,3 +366,22 @@ test "FormPort ignores edits and Save before any task selection" {
   forms.pump(wire, budget=1)
   assert_true(wire.requests.is_empty())
 }
+
+///|
+test "FormPort refuses to replay a key collision" {
+  let (forms, form, _) = form_fixture()
+  let port : &@runtime_abi.FormPort = forms
+  let wire = ScriptedTransport::new()
+  port.write_field(form, "/title", "Colliding edit")
+  assert_eq(port.submit_form(form), @runtime_abi.OK)
+  forms.pump(wire, budget=1)
+  wire.reply(@transport.FakeReply::digest_mismatch())
+  forms.pump(wire, budget=1)
+  let intent = port.status(form).frozen_intent
+  assert_true(intent >= 0)
+  assert_eq(port.resolve_frozen(intent, 1), @runtime_abi.ERR_WRITE_GATE_CLOSED)
+  forms.pump(wire, budget=1)
+  assert_eq(wire.requests.length(), 1)
+  assert_eq(port.status(form).frozen_intent, intent)
+  assert_eq(port.resolve_frozen(intent, 4), @runtime_abi.OK)
+}

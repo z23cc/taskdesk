@@ -1027,7 +1027,10 @@ test "a key collision does not replay and can still be abandoned" {
   rig.tick()
   rig.bridge_wire.reply(@transport.FakeReply::digest_mismatch())
   rig.tick()
-  assert_eq(rig.ctl.frozen_write(), Some((rig.form, KeyCollision)))
+  assert_eq(
+    rig.ctl.forms.frozen_write(),
+    Some((rig.port.status(rig.form).frozen_intent, KeyCollision)),
+  )
   rig.ctl.on_shell_action("replay_frozen")
   rig.tick()
   assert_eq(rig.bridge_wire.requests.length(), 1)
@@ -1035,7 +1038,7 @@ test "a key collision does not replay and can still be abandoned" {
   assert_eq(rig.port.read_field(rig.form, "/title"), "Colliding edit")
   rig.ctl.on_shell_action("abandon_frozen")
   rig.tick()
-  assert_true(rig.ctl.frozen_write() is None)
+  assert_true(rig.ctl.forms.frozen_write() is None)
   assert_eq(rig.port.read_field(rig.form, "/title"), "Colliding edit")
 }
 
@@ -1079,4 +1082,71 @@ test "a failed conflict read can be retried without discarding the local draft" 
     }
     assert_false(rig.port.status(rig.form).has_conflict)
   }
+}
+
+///|
+fn dt2_failed_conflict() -> Rig raise {
+  let row = task_fixture()
+  let rig = Rig::new([row])
+  rig.ctl.on_selected(row.id)
+  rig.port.write_field(rig.form, "/title", "Local title")
+  assert_eq(rig.port.submit_form(rig.form), 0)
+  rig.tick()
+  rig.bridge_wire.reply(
+    @transport.FakeReply::revision_conflict(
+      revision="2",
+      code="task.revision_conflict",
+      pointer="/expected_revision",
+    ),
+  )
+  rig.tick()
+  assert_true(rig.port.status(rig.form).has_conflict)
+  assert_eq(rig.port.resolve_conflict(rig.form, 1), 0)
+  rig.tick()
+  rig.bridge_wire.reply(@transport.FakeReply::ok({}, status=500))
+  rig.tick()
+  assert_true(rig.port.status(rig.form).has_conflict)
+  return rig
+}
+
+///|
+test "conflict read preserves refusal order and the visible pane owns its message" {
+  let rig = dt2_failed_conflict()
+  let edit = rig.form
+  let old = rig.ctl.forms.submit_result(edit).unwrap()
+  let old_seq = rig.ctl.shell.refusals[edit].notice.seq
+  rig.ctl.on_shell_action("new_task")
+  let create = rig.ctl.operation_form(CREATE_OP)
+  rig.port.write_field(create, "/title", "Created task")
+  rig.ctl.on_shell_action("submit_create")
+  rig.tick()
+  rig.bridge_wire.reply(
+    @transport.FakeReply::field_errors(
+      [{ pointer: "/title", code: "invalid_field", message: "Invalid title", }],
+      code="invalid_field",
+    ),
+  )
+  rig.tick()
+  assert_true(rig.ctl.shell.refusals[create].notice.seq > old_seq)
+  let title_reason = rig.ctl.status_line()
+  assert_eq(title_reason, "Server rejected the write at /title")
+  rig.ctl.on_shell_action("back_to_edit")
+  assert_eq(rig.ctl.status_line(), "Task changed on the server")
+  rig.ctl.on_shell_action("retry_conflict")
+  rig.tick()
+  rig.port.write_field(edit, "/title", "While waiting for snapshot")
+  rig.tick()
+  rig.bridge_wire.reply(
+    @transport.FakeReply::ok(
+      task_json({ ..task_fixture(), title: "Server", revision: 2, }),
+    ),
+  )
+  rig.tick()
+  rig.ctl.on_shell_action("new_task")
+  rig.tick()
+  let after_seq = rig.ctl.shell.refusals[edit].notice.seq
+  let now = rig.ctl.status_line()
+  assert_eq(rig.ctl.forms.submit_result(edit), Some(old))
+  assert_eq(after_seq, old_seq)
+  assert_eq(now, title_reason)
 }

@@ -68,18 +68,6 @@ fn SliceController::draft_metadata(
 }
 
 ///|
-fn SliceController::frozen_write(
-  self : SliceController,
-) -> (Int32, @runtime_bridge.BridgeFrozenKind)? {
-  for form in self.write_forms() {
-    if self.draft_metadata(form) is Some({ frozen_kind: Some(kind), .. }) {
-      return Some((form, kind))
-    }
-  }
-  None
-}
-
-///|
 fn SliceController::sync_recovery(self : SliceController) -> Bool {
   let panel = self.shell.recovery
   guard panel.controls.get(0) is Some(metadata_h) && metadata_h > 0 else {
@@ -96,7 +84,7 @@ fn SliceController::sync_recovery(self : SliceController) -> Bool {
     st.has_conflict ||
     orphaned ||
     composing
-  let frozen = self.frozen_write()
+  let frozen = self.forms.frozen_write()
   let failed = meta is Some({ conflict_read_failed: true, .. })
   let ready = meta is Some({ conflict_ready: true, .. })
   let choices = [

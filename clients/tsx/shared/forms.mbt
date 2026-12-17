@@ -459,11 +459,32 @@ pub impl @runtime_abi.FormPort for TaskForms with fn resolve_conflict(
 }
 
 ///|
+/// The submit gate allows only one active write across the slots.
+fn TaskForms::frozen_write(
+  self : TaskForms,
+) -> (Int32, @runtime_bridge.BridgeFrozenKind)? {
+  for _, slot in self.slots {
+    if self.bridge.form_status(slot.bridge_h) is Some(st) &&
+      st.has_frozen &&
+      self.bridge.draft_metadata(slot.bridge_h)
+      is Some({ frozen_kind: Some(kind), .. }) {
+      return Some((st.frozen_intent_h, kind))
+    }
+  }
+  None
+}
+
+///|
 pub impl @runtime_abi.FormPort for TaskForms with fn resolve_frozen(
   self,
   intent,
   action_code,
 ) {
+  if action_code == 1 &&
+    self.frozen_write() is Some((id, KeyCollision)) &&
+    id == intent {
+    return @runtime_abi.ERR_WRITE_GATE_CLOSED
+  }
   self.bridge.resolve_frozen(intent, action_code, (self.clock)())
 }
 

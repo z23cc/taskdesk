@@ -267,7 +267,10 @@ fn SliceController::advance_forms(
   for form in self.write_forms() {
     if form > 0 && self.forms.in_flight(form) {
       flying.push(form)
-      self.shell.pending.insert(form)
+      // A conflict read can be in flight after its write already settled.
+      if self.forms.submit_result(form) is None {
+        self.shell.pending.insert(form)
+      }
     }
   }
   self.forms.pump(transport)

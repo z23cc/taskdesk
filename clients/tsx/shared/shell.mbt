@@ -194,11 +194,13 @@ fn SliceController::status_line(self : SliceController) -> String {
     return block
   }
   let shell = self.shell
-  // A refusal belongs to the form's current intent. An unresolved refusal
-  // outranks ordinary feedback, which is shown in publication order.
+  // An unresolved refusal from the visible pane outranks ordinary feedback.
+  // A refusal stays tied to the intent that produced it.
   let mut unresolved = FooterNotice::{ seq: 0UL, text: "", }
+  let create = self.operation_form(CREATE_OP)
   for form, refusal in shell.refusals {
-    if self.forms.submit_result(form) is Some(result) &&
+    if (form == create) == shell.creating &&
+      self.forms.submit_result(form) is Some(result) &&
       result.intent_id == refusal.intent &&
       result.outcome is Refused(reason~, ..) &&
       (
@@ -422,14 +424,8 @@ pub fn SliceController::on_shell_action(
         "mark_reconciled" => 3
         _ => 4
       }
-      if self.frozen_write() is Some((form, kind)) &&
-        self.form_status(form) is Some(st) &&
-        (code != 1 || kind is OutcomeUnknown) {
-        @runtime_abi.FormPort::resolve_frozen(
-          self.forms,
-          st.frozen_intent,
-          code,
-        )
+      if self.forms.frozen_write() is Some((intent, _)) {
+        @runtime_abi.FormPort::resolve_frozen(self.forms, intent, code)
         |> ignore
       }
     }
