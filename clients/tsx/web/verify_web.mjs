@@ -5,7 +5,7 @@ import { access } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
-import { waitUntil, withHarness, withTimeout } from "../../../scripts/proc_harness.mjs";
+import { sleep, waitUntil, withHarness, withTimeout } from "../../../scripts/proc_harness.mjs";
 
 const CHROME = process.env.CHROME_PATH ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const BUDGET_MS = 1_000;
