@@ -523,7 +523,7 @@ test "delete requires confirmation and uses the selected task's revision" {
   )
   rig.tick()
   assert_eq(rig.ctl.selected(), "")
-  assert_true(rig.ctl.shell.status.has_prefix("Deleted " + row.id))
+  assert_true(rig.ctl.status_line().has_prefix("Deleted " + row.id))
 }
 
 ///|
@@ -569,7 +569,7 @@ test "create submits the five fields and preserves a dirty edit on a receipt" {
   assert_true(rig.port.status(rig.form).dirty)
   assert_eq(rig.port.read_field(create, "/title"), "")
   assert_false(rig.port.status(create).secret_has_value)
-  assert_true(rig.ctl.shell.status.has_prefix("Created " + created.id))
+  assert_true(rig.ctl.status_line().has_prefix("Created " + created.id))
 }
 
 ///|
@@ -589,13 +589,13 @@ test "copy sends the quoted STDIO command and reports its result" {
     copied.val,
     "'/a path/taskdesk' --stdio --db '/data/it'\\''s.db' --subject agent-stdio",
   )
-  assert_eq(rig.ctl.shell.status, "Copied to the clipboard: " + copied.val)
+  assert_eq(rig.ctl.status_line(), "Copied to the clipboard: " + copied.val)
   rig.ctl.configure_mcp("/a path/taskdesk", "/data/it's.db", (_, done) => {
     done(false)
   })
   rig.ctl.on_shell_action("copy_mcp")
   assert_eq(
-    rig.ctl.shell.status,
+    rig.ctl.status_line(),
     "Could not reach the clipboard; the command is " + copied.val,
   )
 }
@@ -623,7 +623,7 @@ test "create receipt leaves post-submit input and the create pane in place" {
   assert_true(rig.port.status(create).dirty)
   assert_true(rig.ctl.shell.creating)
   assert_eq(rig.ctl.selected(), "")
-  assert_true(rig.ctl.shell.status.has_prefix("Created " + created.id))
+  assert_true(rig.ctl.status_line().has_prefix("Created " + created.id))
 }
 
 ///|
@@ -648,7 +648,7 @@ test "resolving a create without a receipt clears the pending footer and keeps t
     assert_false(rig.ctl.shell.pending.contains(create))
     assert_false(rig.port.status(create).in_flight)
     assert_true(rig.port.status(create).frozen_intent < 0)
-    assert_eq(rig.ctl.shell.status, footer)
+    assert_eq(rig.ctl.status_line(), footer)
     assert_eq(rig.port.read_field(create, "/title"), "Created task")
   }
 }
@@ -670,7 +670,7 @@ test "a private-only create error shows a complete rejection message" {
   )
   rig.tick()
   assert_false(rig.ctl.shell.pending.contains(create))
-  assert_eq(rig.ctl.shell.status, "Server rejected the write")
+  assert_eq(rig.ctl.status_line(), "Server rejected the write")
 }
 
 ///|
@@ -816,4 +816,66 @@ test "manual list refresh explains errors including identical errors on later re
     assert_eq(rig.ctl.status_line(), message)
   }
   assert_false(rig.ctl.feed().active())
+}
+
+///|
+test "failed save followed by a successful automatic list read" {
+  let row = task_fixture()
+  let rig = Rig::new([row])
+  rig.ctl.on_selected(row.id)
+  rig.port.write_field(rig.form, "/title", "Untouched by server")
+  assert_eq(rig.port.submit_form(rig.form), 0)
+  rig.tick()
+  let reads = rig.list_wire.requests.length()
+  rig.bridge_wire.reply(@transport.FakeReply::ok({}, status=403))
+  rig.tick()
+  assert_eq(rig.list_wire.requests.length(), reads + 1)
+  assert_eq(rig.ctl.status_line(), "Access revoked")
+  rig.list_wire.reply(@transport.FakeReply::ok({ "items": [task_json(row)] }))
+  rig.tick()
+  assert_eq(rig.ctl.shell.read_notice, "Synced 1 tasks")
+  assert_eq(rig.ctl.status_line(), "Access revoked")
+  assert_true(rig.port.status(rig.form).dirty)
+}
+
+///|
+test "failed save and concurrent read in one tick" {
+  let row = task_fixture()
+  let rig = Rig::new([row])
+  rig.ctl.on_selected(row.id)
+  rig.ctl.on_shell_action("refresh_tasks")
+  rig.tick()
+  rig.port.write_field(rig.form, "/title", "Untouched by server")
+  assert_eq(rig.port.submit_form(rig.form), 0)
+  rig.tick()
+  rig.bridge_wire.reply(@transport.FakeReply::ok({}, status=403))
+  rig.list_wire.reply(@transport.FakeReply::ok({ "items": [task_json(row)] }))
+  rig.tick()
+  assert_eq(rig.ctl.shell.read_notice, "Synced 1 tasks")
+  assert_eq(rig.ctl.status_line(), "Access revoked")
+  assert_true(rig.port.status(rig.form).dirty)
+}
+
+///|
+test "create success concurrent with a list failure" {
+  let row = task_fixture()
+  let rig = Rig::new([row])
+  rig.ctl.on_shell_action("refresh_tasks")
+  rig.tick()
+  rig.ctl.on_shell_action("new_task")
+  let create = rig.ctl.operation_form(CREATE_OP)
+  rig.port.write_field(create, "/title", "Posted")
+  rig.ctl.on_shell_action("submit_create")
+  rig.tick()
+  rig.bridge_wire.reply(
+    @transport.FakeReply::ok(
+      task_json({ ..row, id: "tsk_new", title: "Posted", }),
+      status=201,
+    ),
+  )
+  rig.list_wire.reply(@transport.FakeReply::ok({}, status=500))
+  rig.tick()
+  assert_eq(rig.ctl.shell.read_notice, "Read tasks_list failed")
+  assert_true(rig.ctl.status_line().has_prefix("Created tsk_new (receipt #"))
+  assert_eq(rig.ctl.selected(), "tsk_new")
 }

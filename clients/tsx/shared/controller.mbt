@@ -200,13 +200,15 @@ pub fn SliceController::on_selected(
     self.select_key(key)
     if !self.stress && self.feed.find(key) is Some(row) {
       self.show_create(false)
-      self.shell.status = "Selected " +
+      self.shell.interaction_notice = Some(
+        "Selected " +
         row.id +
         " (r" +
         row.revision.to_string() +
         ", by " +
         row.updated_by +
-        ")"
+        ")",
+      )
     }
   } else {
     self.retarget_refusals = self.retarget_refusals + 1
@@ -375,19 +377,12 @@ pub fn SliceController::tick(
   match self.feed.pump(list_transport, now_ms) {
     Loaded => {
       self.rows_owed = true
-      match self.shell.status {
-        "Connecting to TaskDesk..."
-        | "Refreshing GET /tasks..."
-        | "Read tasks_list failed"
-        | "Access revoked" =>
-          self.shell.status = "Synced " +
-            self.feed.rows().length().to_string() +
-            " tasks"
-        _ => ()
-      }
+      self.shell.read_notice = "Synced " +
+        self.feed.rows().length().to_string() +
+        " tasks"
     }
-    Failed => self.shell.status = "Read tasks_list failed"
-    AccessRevoked => self.shell.status = "Access revoked"
+    Failed => self.shell.read_notice = "Read tasks_list failed"
+    AccessRevoked => self.shell.read_notice = "Access revoked"
     Waiting => ()
   }
   // Every tick, not only when a read lands: a draft that was dirty or
