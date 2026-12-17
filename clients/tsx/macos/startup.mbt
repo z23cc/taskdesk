@@ -19,7 +19,7 @@ fn percentile(sorted : Array[Double], p : Double) -> Double {
 }
 
 ///|
-let init_iters : Int = 100
+let init_iters : Int32 = 100
 
 ///|
 fn run_startup_probe(args : Args, t0 : UInt64) -> Bool raise {

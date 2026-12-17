@@ -967,7 +967,7 @@ fn Rig::scenario_replay(self : Rig) -> Unit raise {
 }
 
 ///|
-const S5_ROUNDS : Int = 1000
+const S5_ROUNDS : Int32 = 1000
 
 ///|
 fn Rig::scenario_sandbox(self : Rig) -> Unit raise {
