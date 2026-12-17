@@ -699,7 +699,7 @@ fn Rig::scenario_ime(self : Rig) -> String raise {
   let ts = @mac.host_now_ns()
   self.send([
     Key(1U, ts, 0U, 0U, Down, true, false, session, 0UL, "", [
-      SetMarkedText(0, 0, marked.length(), 0, marked, []),
+      SetMarkedText(-1, 0, marked.length(), 0, marked, []),
     ]),
   ])
   self.step()
@@ -732,7 +732,7 @@ fn Rig::scenario_ime(self : Rig) -> String raise {
   let committed = "任务"
   self.send([
     Key(1U, @mac.host_now_ns(), 0U, 0U, Down, true, false, session, 0UL, "", [
-      InsertText(0, 0, committed),
+      InsertText(-1, 0, committed),
     ]),
   ])
   self.step()
@@ -905,7 +905,7 @@ fn Rig::scenario_focus_keymap(self : Rig) -> Unit raise {
   let session = self.app.host.driver().ime_model().unwrap().session
   self.send([
     Key(1U, @mac.host_now_ns(), 0U, 0U, Down, true, false, session, 0UL, "", [
-      SetMarkedText(0, 0, 6, 0, "ren wu", []),
+      SetMarkedText(-1, 0, 6, 0, "ren wu", []),
     ]),
   ])
   self.step()
@@ -917,7 +917,7 @@ fn Rig::scenario_focus_keymap(self : Rig) -> Unit raise {
   }
   self.send([
     Key(1U, @mac.host_now_ns(), 0U, 0U, Down, true, false, session, 0UL, "", [
-      InsertText(0, 0, "任务"),
+      InsertText(-1, 0, "任务"),
     ]),
   ])
   self.step()
