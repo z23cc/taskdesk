@@ -576,3 +576,76 @@ test "copy sends the quoted STDIO command and reports its result" {
     "Could not reach the clipboard; the command is " + copied.val,
   )
 }
+
+///|
+test "create receipt leaves post-submit input and the create pane in place" {
+  let rig = Rig::new([task_fixture()])
+  rig.ctl.on_shell_action("new_task")
+  let create = rig.ctl.operation_form(CREATE_OP)
+  rig.port.write_field(create, "/title", "First title")
+  rig.ctl.on_shell_action("submit_create")
+  rig.tick()
+  assert_true(rig.port.status(create).in_flight)
+  rig.port.write_field(create, "/title", "Next draft")
+  let created = {
+    ..task_fixture(),
+    id: "tsk_first_write",
+    title: "First title",
+  }
+  rig.bridge_wire.reply(
+    @transport.FakeReply::ok(task_json(created), status=201),
+  )
+  rig.tick()
+  assert_eq(rig.port.read_field(create, "/title"), "Next draft")
+  assert_true(rig.port.status(create).dirty)
+  assert_true(rig.ctl.shell.creating)
+  assert_eq(rig.ctl.selected(), "")
+  assert_true(rig.ctl.shell.status.has_prefix("Created " + created.id))
+}
+
+///|
+test "resolving a create without a receipt clears the pending footer and keeps the draft" {
+  for
+    (action, footer) in [
+      ("mark_reconciled", "Marked the write reconciled"),
+      ("abandon_frozen", "Abandoned the write"),
+    ] {
+    let rig = Rig::new([task_fixture()])
+    rig.ctl.on_shell_action("new_task")
+    let create = rig.ctl.operation_form(CREATE_OP)
+    rig.port.write_field(create, "/title", "Created task")
+    rig.ctl.on_shell_action("submit_create")
+    rig.tick()
+    rig.bridge_wire.completion = Some(Err(Lost(reason="connection dropped")))
+    rig.tick()
+    assert_true(rig.ctl.shell.pending.contains(create))
+    assert_true(rig.port.status(create).frozen_intent >= 0)
+    rig.ctl.on_shell_action(action)
+    rig.tick()
+    assert_false(rig.ctl.shell.pending.contains(create))
+    assert_false(rig.port.status(create).in_flight)
+    assert_true(rig.port.status(create).frozen_intent < 0)
+    assert_eq(rig.ctl.shell.status, footer)
+    assert_eq(rig.port.read_field(create, "/title"), "Created task")
+  }
+}
+
+///|
+test "a private-only create error shows a complete rejection message" {
+  let rig = Rig::new([task_fixture()])
+  rig.ctl.on_shell_action("new_task")
+  let create = rig.ctl.operation_form(CREATE_OP)
+  rig.port.write_field(create, "/title", "Created task")
+  set_audit_note(rig.port, create, rig.ctl.host().driver(), "TEST-ONLY")
+  rig.ctl.on_shell_action("submit_create")
+  rig.tick()
+  rig.bridge_wire.reply(
+    @transport.FakeReply::field_errors(
+      [{ pointer: "/audit_note", code: "TEST-ONLY", message: "TEST-ONLY", }],
+      code="TEST-ONLY",
+    ),
+  )
+  rig.tick()
+  assert_false(rig.ctl.shell.pending.contains(create))
+  assert_eq(rig.ctl.shell.status, "Server rejected the write")
+}

@@ -356,9 +356,17 @@ fn SliceController::settle_shell_forms(self : SliceController) -> Unit {
     self.shell.pending.remove(form)
     match result.outcome {
       Committed(receipt) => self.apply_write_receipt(form, receipt)
+      Reconciled => {
+        self.shell.status = "Marked the write reconciled"
+        self.feed.request()
+      }
+      ReceiptUnavailable => {
+        self.shell.status = "Write settled; receipt unavailable"
+        self.feed.request()
+      }
       Refused(reason~, category~, field_errors~) =>
         self.shell.status = match (reason, category) {
-          (InvalidFields, _) =>
+          (InvalidFields, _) if !field_errors.is_empty() =>
             "Server rejected the write at " +
             field_errors.map(error => error.0).join(", ")
           (RevisionConflict, _) => "Task changed on the server"
@@ -380,10 +388,17 @@ fn SliceController::apply_write_receipt(
   let seq = receipt.received_at_seq.to_string()
   match receipt.op_name {
     CREATE_OP => {
-      self.forms.reset_create(form)
+      // The bridge keeps later edits dirty after a commit. Marked text is
+      // still owned by the host and hasn't been forwarded into that draft.
+      let composing = self.shell.creating &&
+        self.host.driver().ime_model() is Some({ marked_start, .. }) &&
+        marked_start >= 0
+      let reset = !composing && self.forms.reset_committed_create(form)
       if parse_task_item(receipt.output) is Some(row) {
         self.shell.status = "Created " + row.id + " (receipt #" + seq + ")"
-        if self.can_replace_edit() && self.forms.retarget(self.edit_form(), row) {
+        if reset &&
+          self.can_replace_edit() &&
+          self.forms.retarget(self.edit_form(), row) {
           self.select_key(row.id)
           self.show_create(false)
         }

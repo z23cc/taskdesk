@@ -165,13 +165,17 @@ pub fn TaskForms::retarget(
 }
 
 ///|
-fn TaskForms::reset_create(self : TaskForms, form : Int32) -> Unit {
-  guard self.slots.get(form) is Some(slot) else { return }
-  let next = self.bridge.open_form(CREATE_OP, "", create_seed())
-  if next > 0 {
-    self.bridge.close_form(slot.bridge_h) |> ignore
-    slot.bridge_h = next
+fn TaskForms::reset_committed_create(self : TaskForms, form : Int32) -> Bool {
+  guard self.slots.get(form) is Some(slot) &&
+    self.bridge.form_status(slot.bridge_h)
+    is Some({ dirty: false, secret_has_value: false, .. }) else {
+    return false
   }
+  let next = self.bridge.open_form(CREATE_OP, "", create_seed())
+  guard next > 0 else { return false }
+  self.bridge.close_form(slot.bridge_h) |> ignore
+  slot.bridge_h = next
+  true
 }
 
 ///|
