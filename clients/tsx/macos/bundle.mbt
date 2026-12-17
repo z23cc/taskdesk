@@ -57,6 +57,7 @@ impl @runtime_abi.BundlePort for ObservedBundle with fn dispatch(
     match action {
       "select_task" => ctl.on_selected(payload)
       "toggle_stress" => ctl.on_stress(!ctl.stress())
+      "open_palette" => ctl.forms().reset_palette_query()
       _ => ()
     }
   }

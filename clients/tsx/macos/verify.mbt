@@ -930,10 +930,27 @@ fn Rig::scenario_focus_keymap(self : Rig) -> Unit raise {
     )
   }
 
-  self.keymap_hit("close_palette", @engine.vk_escape)
+  self.focus_key(@engine.vk_tab, mods=@engine.mod_shift)
+  let close = self.focus_packet()
+  guard close.focused_idx >= 0 &&
+    close.nodes[close.focused_idx].label == "Close" else {
+    fail("expected Close to have focus before pressing Enter")
+  }
+  self.keymap_hit("close_palette", @engine.vk_return)
   let closed = self.focus_packet()
   guard !closed.nodes.iter().any(n => n.label == "Command palette") &&
-    focus_id(closed) == detail else {
+    focus_id(closed) == detail &&
+    self.status().dirty else {
+    fail("Enter on Close did not restore focus and keep the draft dirty")
+  }
+  self.keymap_hit("open_palette", 0U, mods=@engine.mod_meta, chars="k")
+  guard focus_id(self.focus_packet()) == query && self.win.ime_text == "" else {
+    fail("opening did not clear the command input")
+  }
+  self.keymap_hit("close_palette", @engine.vk_escape)
+  let escaped = self.focus_packet()
+  guard !escaped.nodes.iter().any(n => n.label == "Command palette") &&
+    focus_id(escaped) == detail else {
     fail("Escape did not hide the palette and return focus to the detail field")
   }
   self.keymap_hit("open_palette", 0U, mods=@engine.mod_meta, chars="k")
@@ -945,6 +962,20 @@ fn Rig::scenario_focus_keymap(self : Rig) -> Unit raise {
   })
   guard focus_id(self.focus_packet()) == detail else {
     fail("running Save Task did not restore focus")
+  }
+  self.keymap_hit("open_palette", 0U, mods=@engine.mod_meta, chars="k")
+  self.focus_key(@engine.vk_tab)
+  self.keymap_hit("next_command", @engine.vk_down)
+  self.keymap_hit("run_palette", @engine.vk_return)
+  guard focus_id(self.focus_packet()) == focus_id(list) else {
+    fail("command did not focus the task list")
+  }
+  self.keymap_hit("open_palette", 0U, mods=@engine.mod_meta, chars="k")
+  self.focus_key(@engine.vk_tab)
+  self.keymap_hit("previous_command", @engine.vk_up)
+  self.keymap_hit("run_palette", @engine.vk_return)
+  guard focus_id(self.focus_packet()) == detail else {
+    fail("command did not focus task details")
   }
   say("B3_S6", {
     "hit_js_entries": Json::number(1),
@@ -958,6 +989,9 @@ fn Rig::scenario_focus_keymap(self : Rig) -> Unit raise {
     "nbax_version": Json::number(5),
     "keyboard_save": Json::boolean(true),
     "palette_save": Json::boolean(true),
+    "close_enter_kept_draft": Json::boolean(true),
+    "palette_input_reset": Json::boolean(true),
+    "palette_focus_commands": Json::boolean(true),
   })
 }
 

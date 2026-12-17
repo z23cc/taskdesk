@@ -55,6 +55,13 @@ const PALETTE_OP = "command_palette"
 const PALETTE_QUERY = "/query"
 
 ///|
+pub fn TaskForms::reset_palette_query(self : TaskForms) -> Unit {
+  for id in self.palette_queries.keys().collect() {
+    self.palette_queries[id] = ""
+  }
+}
+
+///|
 fn TaskForms::next_form_id(self : TaskForms) -> Int32 {
   let id = self.next_id
   self.next_id = id + 1

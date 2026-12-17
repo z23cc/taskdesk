@@ -22,7 +22,9 @@ const dispatch = app.dispatch;
 app.dispatch = (...args) => {
   dispatches.push([args[0], args[1]]);
   if (dispatches.length > 32) dispatches.shift();
-  return dispatch(...args);
+  const rc = dispatch(...args);
+  if (rc === 0 && args[0] === "open_palette") wasm.td_reset_palette();
+  return rc;
 };
 const canvas = document.querySelector("#surface");
 const mirror = document.querySelector("#mirror");

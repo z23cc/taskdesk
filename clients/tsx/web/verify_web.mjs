@@ -13,6 +13,24 @@ const LIFECYCLE_COUNT = 1_000;
 const VIEWPORT = { width: 1200, height: 800 };
 const COMMAND_TIMEOUT_MS = 30_000;
 
+// Sample the header of the packet the live Wasm host gives the AX mirror.
+const OBSERVE_NBAX = `(() => {
+  const instantiate = WebAssembly.instantiate;
+  WebAssembly.instantiate = (module, imports) => {
+    const publish = imports?.host?.publish_ax_snapshot;
+    if (!publish) return instantiate(module, imports);
+    WebAssembly.instantiate = instantiate;
+    imports.host.publish_ax_snapshot = (packed, length) => {
+      const result = publish(packed, length);
+      if (length >= 6 && packed.startsWith("\\u424e\\u5841")) {
+        globalThis.__b3NbaxVersion = packed.charCodeAt(2);
+      }
+      return result;
+    };
+    return instantiate(module, imports);
+  };
+})();`;
+
 const HELPERS = `globalThis.__b3 = (() => {
   const mirror = document.querySelector("#mirror");
   const canvas = document.querySelector("#surface");
@@ -110,6 +128,7 @@ async function withChrome(tsx, exercise) {
   await withChromePage(CHROME, async (call) => {
     await call("Page.enable");
     await call("Runtime.enable");
+    await call("Page.addScriptToEvaluateOnNewDocument", { source: OBSERVE_NBAX });
     await call("Emulation.setDeviceMetricsOverride", { ...VIEWPORT, deviceScaleFactor: 1, mobile: false });
     report = await exercise({
       async ev(expression) {
@@ -157,6 +176,7 @@ async function withWebKit(harness, exercise) {
   // Playwright's page timeouts do not cover evaluate or raw input.
   const bounded = (operation, fn) => withTimeout(`WebKit ${operation}`, COMMAND_TIMEOUT_MS, fn);
   const page = await bounded("newPage", () => browser.newPage({ viewport: VIEWPORT }));
+  await bounded("addInitScript", () => page.addInitScript(OBSERVE_NBAX));
   page.on("pageerror", (error) => console.error("[webkit] page error:", error));
   // Playwright WebKit has no IME composition command. Deliver composition
   // events to the focused textarea used by the real host fallback.
@@ -762,16 +782,38 @@ async function verifyFocusKeymap(page, { wait, click, select, axSet, frames, sta
   const discards = await ev("__taskdesk.stat(2)") - discardBefore;
   if (ime !== 0 || discards !== 0) throw new Error(`web S6 composition: JS entries=${ime}, discard_ime=${discards}`);
 
-  await hit("close_palette", "Escape");
+  await key("Tab", "Shift");
+  if ((await snapshot()).label !== "Close") throw new Error("web S6: expected Close before Enter");
+  await hit("close_palette", "Enter");
   const closed = await snapshot();
-  if (closed.pane || closed.focused !== detail) throw new Error(`web S6: Escape did not hide and restore ${JSON.stringify(closed)}`);
+  if (closed.pane || closed.focused !== detail || !(await status()).dirty) {
+    throw new Error(`web S6: Enter on Close did not restore focus and keep the draft dirty ${JSON.stringify(closed)}`);
+  }
+  await hit("open_palette", "k", mod);
+  const reopened = await snapshot();
+  if (reopened.text !== "" || reopened.focused !== open.query) throw new Error("web S6: opening did not clear the command input");
+  await hit("close_palette", "Escape");
+  const escaped = await snapshot();
+  if (escaped.pane || escaped.focused !== detail) throw new Error(`web S6: Escape did not hide and restore ${JSON.stringify(escaped)}`);
   await hit("open_palette", "k", mod);
   await hit("run_palette", "Enter");
   await saved(paletteTitle);
   if ((await snapshot()).focused !== detail) throw new Error("web S6: running Save Task did not restore focus");
+  await hit("open_palette", "k", mod);
+  await key("Tab");
+  await hit("next_command", "ArrowDown");
+  await hit("run_palette", "Enter");
+  if ((await snapshot()).label !== "100k stress") throw new Error("web S6: command did not focus the task list");
+  await hit("open_palette", "k", mod);
+  await key("Tab");
+  await hit("previous_command", "ArrowUp");
+  await hit("run_palette", "Enter");
+  if ((await snapshot()).focused !== detail) throw new Error("web S6: command did not focus task details");
+  const version = await ev("globalThis.__b3NbaxVersion");
   return {
     hit_js_entries: 1, miss_js_entries: miss, ime_js_entries: ime, discard_ime: discards,
-    marked_kept: true, committed_text: "任务", trap: true, restored: true, nbax_version: 5,
+    marked_kept: true, committed_text: "任务", trap: true, restored: true, nbax_version: version,
     keyboard_save: true, palette_save: true,
+    close_enter_kept_draft: true, palette_input_reset: true, palette_focus_commands: true,
   };
 }

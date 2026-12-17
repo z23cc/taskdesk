@@ -5,5 +5,6 @@
 pub const CONTRACT_VERSION : String = "TaskDesk@0.1.0"
 
 ///|
-/// SHA-256 of the Contract IR `dist/app.bundle.js` was compiled against.
+/// SHA-256 of the reserialized service Contract IR with the local palette
+/// form appended. It differs from the hash of the raw spec/cmd/contract_ir output.
 pub const CONTRACT_SHA256 : String = "936ca2974a77eeb7aac404ff6f914528f7fa5cf24fb54f3264cc4a902945f060"

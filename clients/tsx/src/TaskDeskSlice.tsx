@@ -114,7 +114,10 @@ export function TaskDeskSlice() {
           <Field form={palette} pointer="/query" />
           <Text styleId={25} text="Tab to commands, then ↑ or ↓ to select" />
           <Button action="run_palette" styleId={22} label={() => "Run " + commands[command()]} />
-          <Button action="close_palette" styleId={22} label="Close" />
+          <FocusScope>
+            <Keymap bindings={{ Enter: "close_palette" }} />
+            <Button action="close_palette" styleId={22} label="Close" />
+          </FocusScope>
         </FocusScope>
       </Show>
     </Box>,

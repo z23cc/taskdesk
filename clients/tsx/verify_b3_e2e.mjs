@@ -474,7 +474,8 @@ function summarize(platform, seen, mcp, lost, after, env) {
   assert(
     s6?.hit_js_entries === 1 && s6.miss_js_entries === 0 && s6.ime_js_entries === 0 &&
     s6.discard_ime === 0 && s6.marked_kept && s6.committed_text === "任务" &&
-    s6.trap && s6.restored && s6.nbax_version === 5 && s6.keyboard_save && s6.palette_save,
+    s6.trap && s6.restored && s6.nbax_version === 5 && s6.keyboard_save && s6.palette_save &&
+    s6.close_enter_kept_draft && s6.palette_input_reset && s6.palette_focus_commands,
     `${platform} S6: ${JSON.stringify(s6)}`,
   );
   lines.push(`${platform} S6: ${JSON.stringify(s6)}`);

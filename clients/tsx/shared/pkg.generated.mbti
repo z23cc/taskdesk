@@ -82,6 +82,7 @@ pub fn TaskForms::persistable_snapshot(Self, Int32) -> @json.Json?
 pub fn TaskForms::pinned(Self, Int32) -> Bool
 pub fn TaskForms::pump(Self, &@transport.HttpTransport, budget? : Int32) -> Unit
 pub fn TaskForms::refresh(Self, Int32, TaskRow) -> Bool
+pub fn TaskForms::reset_palette_query(Self) -> Unit
 pub fn TaskForms::retarget(Self, Int32, TaskRow) -> Bool
 pub fn TaskForms::task_of(Self, Int32) -> String
 pub impl @runtime_abi.FormPort for TaskForms

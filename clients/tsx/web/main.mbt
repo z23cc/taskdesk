@@ -199,6 +199,12 @@ pub fn td_selected_key() -> String {
 }
 
 ///|
+#export_name("td_reset_palette")
+pub fn td_reset_palette() -> Unit {
+  forms.reset_palette_query()
+}
+
+///|
 #export_name("td_edit_form")
 pub fn td_edit_form() -> Int32 {
   ctl.edit_form()

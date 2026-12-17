@@ -4,7 +4,9 @@
 #   bash clients/tsx/build_tsx.sh           # regenerate dist/ and the host digest
 #   bash clients/tsx/build_tsx.sh --check   # fail if any generated file drifted
 #
-# Pipeline: live Contract IR plus the TSX-only form -> its SHA-256 ->
+# Pipeline: append the TSX-only form to the service Contract IR, reserialize,
+# and hash the resulting bytes with SHA-256. This differs from hashing the
+# raw output of spec/cmd/contract_ir. Then run
 # Stage 1 `bun check --no-script -p` on the unchanged project -> Stage 2
 # `nativebit/tools/nb-tsx` -> `dist/app.bundle.js` + `dist/row_templates.ir.json`
 # and `shared/contract_meta.mbt`, which hands both hosts the same contract
@@ -73,7 +75,8 @@ cat > "${work}/contract_meta.mbt" <<EOF
 pub const CONTRACT_VERSION : String = "${version}"
 
 ///|
-/// SHA-256 of the Contract IR \`dist/app.bundle.js\` was compiled against.
+/// SHA-256 of the reserialized service Contract IR with the local palette
+/// form appended. It differs from the hash of the raw spec/cmd/contract_ir output.
 pub const CONTRACT_SHA256 : String = "${sha}"
 EOF
 

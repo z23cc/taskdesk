@@ -91,6 +91,15 @@
       ]
     },
     {
+      "id": "km_ca18ef9e",
+      "bindings": [
+        {
+          "key": "Enter",
+          "action": "close_palette"
+        }
+      ]
+    },
+    {
       "id": "km_cfc8a4a8",
       "bindings": [
         {
