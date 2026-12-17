@@ -1433,7 +1433,13 @@ fn Rig::scenario_list_shell(self : Rig) -> Unit raise {
 fn Rig::assert_list_shell_fits(self : Rig) -> Unit raise {
   let (width, height) = self.app.host.driver().viewport()
   let commands = self.find_text("Commands").unwrap().presented_rect
-  let footer = self.find_text("Showing Blocked tasks").unwrap().presented_rect
+  guard @transport.parse_body(self.app.ctl.state_json())
+    is Parsed(Object(state)) &&
+    state.get("status_line") is Some(String(status)) &&
+    self.find_text(status) is Some(footer_node) else {
+    fail("status line is missing from the scene")
+  }
+  let footer = footer_node.presented_rect
   assert_true(
     commands.y + commands.h <= footer.y,
     msg="Commands overlaps the status line at height " + height.to_string(),

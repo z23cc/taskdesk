@@ -719,7 +719,10 @@ async function verifyListShell(page, { wait, press, click, typeKeys, axSet, stat
   await wait("the light palette restored", `!__taskdesk.state().dark && ${pixel} === ${JSON.stringify(light)}`);
   const layout = `(() => {
     const commands = __b3.rect(__b3.button("Commands"));
-    const footer = __b3.rect(__b3.byLabel("Showing Blocked tasks"));
+    const status = __taskdesk.state().status_line;
+    const footerNode = __b3.byLabel(status);
+    if (!footerNode) throw new Error("Status line is missing from the AX mirror: " + status);
+    const footer = __b3.rect(footerNode);
     const { width, height } = document.querySelector("#surface").getBoundingClientRect();
     const inside = r => r.w > 0 && r.h > 0 && r.x >= 0 && r.y >= 0 &&
       r.x + r.w <= width && r.y + r.h <= height;

@@ -897,8 +897,16 @@ test "a later explicit refresh shows failures after a successful save" {
     rig.bridge_wire.reply(@transport.FakeReply::ok(task_json(saved)))
     rig.tick()
     assert_true(rig.ctl.status_line().has_prefix("Saved (receipt #"))
+    rig.list_wire.reply(
+      @transport.FakeReply::ok({ "items": [task_json(saved)] }),
+    )
+    rig.tick()
+    assert_false(rig.ctl.feed().active())
+    let reads = rig.list_wire.requests.length()
     rig.ctl.on_shell_action("refresh_tasks")
     assert_eq(rig.ctl.status_line(), "Refreshing GET /tasks...")
+    rig.tick()
+    assert_eq(rig.list_wire.requests.length(), reads + 1)
     rig.list_wire.reply(@transport.FakeReply::ok({}, status=code))
     rig.tick()
     assert_eq(rig.ctl.status_line(), message)
