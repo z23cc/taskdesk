@@ -1,4 +1,4 @@
-globalThis.__nbRowTemplatesJson = "{\n  \"version\": 1,\n  \"contract_version\": \"TaskDesk@0.1.0\",\n  \"templates\": [\n    {\n      \"id\": \"task_row\",\n      \"row_height_pt\": 44,\n      \"style_id\": 1,\n      \"selected_style_id\": 2,\n      \"on_click_action\": \"select_task\",\n      \"slots\": [\n        {\n          \"slot_id\": \"primary\",\n          \"field\": \"title\",\n          \"style_id\": 10,\n          \"kind\": \"text\",\n          \"fallback\": \"\"\n        },\n        {\n          \"slot_id\": \"meta\",\n          \"field\": \"status\",\n          \"style_id\": 11,\n          \"kind\": \"text\",\n          \"fallback\": \"\"\n        },\n        {\n          \"slot_id\": \"priority\",\n          \"field\": \"priority\",\n          \"style_id\": 12,\n          \"kind\": \"badge\",\n          \"prefix\": \"P\",\n          \"fallback\": \"\"\n        },\n        {\n          \"slot_id\": \"reviewBadge\",\n          \"field\": \"needs_review\",\n          \"style_id\": 13,\n          \"kind\": \"bool_badge\",\n          \"true_label\": \"REVIEW\",\n          \"false_label\": \"\"\n        }\n      ]\n    }\n  ]\n}\n";
+globalThis.__nbRowTemplatesJson = "{\n  \"version\": 1,\n  \"contract_version\": \"TaskDesk@0.1.0\",\n  \"templates\": [\n    {\n      \"id\": \"task_row\",\n      \"row_height_pt\": 44,\n      \"style_id\": 1,\n      \"selected_style_id\": 2,\n      \"on_click_action\": \"select_task\",\n      \"slots\": [\n        {\n          \"slot_id\": \"primary\",\n          \"field\": \"title\",\n          \"style_id\": 10,\n          \"kind\": \"text\",\n          \"fallback\": \"\"\n        },\n        {\n          \"slot_id\": \"meta\",\n          \"field\": \"status\",\n          \"style_id\": 11,\n          \"kind\": \"text\",\n          \"fallback\": \"\"\n        },\n        {\n          \"slot_id\": \"priority\",\n          \"field\": \"priority\",\n          \"style_id\": 12,\n          \"kind\": \"badge\",\n          \"prefix\": \"P\",\n          \"fallback\": \"\"\n        },\n        {\n          \"slot_id\": \"reviewBadge\",\n          \"field\": \"needs_review\",\n          \"style_id\": 13,\n          \"kind\": \"bool_badge\",\n          \"true_label\": \"REVIEW\",\n          \"false_label\": \"\"\n        }\n      ]\n    }\n  ],\n  \"keymaps\": [\n    {\n      \"id\": \"km_188db2d9\",\n      \"bindings\": [\n        {\n          \"key\": \"Mod+S\",\n          \"action\": \"submit_edit\"\n        },\n        {\n          \"key\": \"Mod+K\",\n          \"action\": \"open_palette\"\n        },\n        {\n          \"key\": \"F6\",\n          \"action\": \"focus_detail\"\n        }\n      ]\n    },\n    {\n      \"id\": \"km_3abc416e\",\n      \"bindings\": [\n        {\n          \"key\": \"Escape\",\n          \"action\": \"close_palette\"\n        },\n        {\n          \"key\": \"Enter\",\n          \"action\": \"run_palette\"\n        },\n        {\n          \"key\": \"Up\",\n          \"action\": \"previous_command\"\n        },\n        {\n          \"key\": \"Down\",\n          \"action\": \"next_command\"\n        }\n      ]\n    },\n    {\n      \"id\": \"km_8eb4f9bb\",\n      \"bindings\": [\n        {\n          \"key\": \"F6\",\n          \"action\": \"focus_list\"\n        }\n      ]\n    },\n    {\n      \"id\": \"km_cfc8a4a8\",\n      \"bindings\": [\n        {\n          \"key\": \"F6\",\n          \"action\": \"focus_detail\"\n        }\n      ]\n    }\n  ]\n}\n";
 // nbtsx-runtime:runtime.ts
 class HostFailure {
   code;
@@ -179,6 +179,14 @@ function readFormStatus(form) {
     secret_has_value: raw.secret_has_value === true
   };
 }
+var shorthands = new Set([
+  "submit_edit",
+  "conflict_reload",
+  "conflict_keep",
+  "conflict_cancel",
+  "replay_frozen",
+  "reconcile_frozen"
+]);
 function shorthand(action) {
   return () => {
     const { scope } = actionContext();
@@ -264,7 +272,7 @@ function textChildren(child) {
     return child.map(textChildren).join("");
   throw new HostFailure(-3);
 }
-function mountTree(child, root, parent, templates) {
+function mountTree(child, root, parent, tables) {
   const { host, scope } = current();
   if (child == null || typeof child === "boolean")
     return;
@@ -275,7 +283,7 @@ function mountTree(child, root, parent, templates) {
   }
   if (!("tag" in child)) {
     for (const node of child)
-      mountTree(node, root, parent, templates);
+      mountTree(node, root, parent, tables);
     return;
   }
   const { tag, props, children } = child;
@@ -283,9 +291,11 @@ function mountTree(child, root, parent, templates) {
   switch (tag) {
     case "VirtualList": {
       const id = props.templateId ?? props.id;
-      const action = templates.get(id);
-      if (action)
-        scope.registerAction(action, props.onAction ?? (() => {}));
+      const action = tables.templates.get(id);
+      if (action && props.onAction)
+        scope.registerAction(action, props.onAction);
+      else if (action)
+        scope.borrowed.push(action);
       const list = handle(host.nb_rt_mount_vlist(root, parent, lo, hi, id, props.viewportHeight ?? props.rowHeight));
       if (props.source !== undefined)
         valueBinding(scope, props.source, (value) => {
@@ -305,6 +315,29 @@ function mountTree(child, root, parent, templates) {
     case "SecretField":
       handle(host.nb_rt_bind_secret_field(root, parent, fieldForm(scope, props).handle, props.pointer));
       return;
+    case "Keymap": {
+      const table = tables.keymaps.get(props.__nbKeymap ?? "");
+      if (!table)
+        throw new HostFailure(-3);
+      handle(host.nb_rt_bind_keymap(root, parent, table.index));
+      const onAction = props.onAction;
+      if (onAction)
+        for (const name of table.actions)
+          scope.registerAction(name, onAction);
+      else
+        scope.borrowed.push(...table.actions);
+      return;
+    }
+    case "FocusScope": {
+      let node;
+      const style = mountValue(scope, props.styleId ?? 0, (value) => check(host.nb_rt_set_style(node, value)));
+      node = handle(host.nb_rt_create_box(root, parent, lo, hi, style));
+      for (const nested of children)
+        mountTree(nested, root, node, tables);
+      const on = (flag) => flag !== undefined && read(flag);
+      valueBinding(scope, () => (on(props.trap) ? 1 : 0) | (on(props.restoreFocus) ? 2 : 0) | (on(props.autoFocus) ? 4 : 0), (flags) => check(host.nb_rt_bind_focus_scope(root, node, flags)));
+      return;
+    }
     case "Text":
     case "Button":
     case "Show":
@@ -312,7 +345,10 @@ function mountTree(child, root, parent, templates) {
       let node;
       const style = mountValue(scope, props.styleId ?? 0, (value) => check(host.nb_rt_set_style(node, value)));
       if (tag === "Button") {
-        scope.registerAction(props.action, props.onAction ?? shorthand(props.action));
+        if (props.onAction)
+          scope.registerAction(props.action, props.onAction);
+        else
+          scope.borrowed.push(props.action);
       }
       if (tag === "Text" || tag === "Button") {
         const fallback = textChildren(children.length ? children : props.children);
@@ -325,7 +361,7 @@ function mountTree(child, root, parent, templates) {
       } else {
         node = handle(host.nb_rt_create_box(root, parent, lo, hi, style));
         for (const nested of children)
-          mountTree(nested, root, node, templates);
+          mountTree(nested, root, node, tables);
         if (tag === "Show")
           show(scope, host, node, props.when, props.form);
       }
@@ -342,6 +378,7 @@ function clearScope(scope, host) {
   scope.effects.clear();
   scope.dirty.clear();
   scope.statusEffects.clear();
+  scope.borrowed.length = 0;
   scope.namedForms.clear();
   let result = 0;
   for (const form of scope.forms) {
@@ -359,6 +396,8 @@ function clearScope(scope, host) {
 function createApp(component, manifestJson, hash) {
   const manifest = JSON.parse(manifestJson);
   const templates = new Map(manifest.templates.map((template) => [template.id, template.on_click_action]));
+  const keymaps = new Map((manifest.keymaps ?? []).map((keymap, index) => [keymap.id, { index, actions: [...new Set(keymap.bindings.map((binding) => binding.action))] }]));
+  const tables = { templates, keymaps };
   const scopes = new Map;
   const actionScopes = new Map;
   let host;
@@ -402,6 +441,10 @@ function createApp(component, manifestJson, hash) {
         const meta = JSON.parse(contractMetaJson);
         if (meta.abi_version !== 1 || meta.contract_version !== manifest.contract_version || !["macos", "web", "headless"].includes(meta.platform) || typeof meta.contract_sha256 !== "string" || hash && meta.contract_sha256 && hash !== meta.contract_sha256)
           return -5;
+        const loaded = meta.keymaps ?? [];
+        const ids = [...keymaps.keys()];
+        if (!Array.isArray(loaded) || loaded.length !== ids.length || loaded.some((id, i) => id !== ids[i]))
+          return -5;
       } catch {
         return -5;
       }
@@ -423,15 +466,26 @@ function createApp(component, manifestJson, hash) {
         effects: new Set,
         dirty: new Set,
         statusEffects: new Set,
+        borrowed: [],
         nextKey: 0,
         registerAction(name, action) {
           if (actionScopes.has(name))
+            throw new HostFailure(-3);
+          const previous = scope.actions.get(name);
+          if (previous && previous !== action)
             throw new HostFailure(-3);
           scope.actions.set(name, action);
         }
       };
       const result = run(scope, "mount", () => {
-        mountTree(setup(), root, parent, templates);
+        mountTree(setup(), root, parent, tables);
+        for (const name of scope.borrowed) {
+          if (scope.actions.has(name))
+            continue;
+          if (!shorthands.has(name))
+            throw new HostFailure(-3);
+          scope.registerAction(name, shorthand(name));
+        }
         for (const update of scope.statusEffects)
           update();
       });
@@ -496,6 +550,7 @@ function createApp(component, manifestJson, hash) {
       host = undefined;
       component = undefined;
       templates.clear();
+      keymaps.clear();
       return result;
     }
   };
@@ -505,21 +560,51 @@ function createApp(component, manifestJson, hash) {
 function TaskDeskSlice() {
   const [selectedId, setSelectedId] = createSignal("");
   const [stress, setStress] = createSignal(false);
+  const [listFocus, setListFocus] = createSignal(0);
+  const [detailFocus, setDetailFocus] = createSignal(0);
+  const [paletteOpen, setPaletteOpen] = createSignal(false);
+  const [command, setCommand] = createSignal(0);
   const edit = openForm("tasks_update", "", {});
-  return jsx("Box", { ["layout"]: "row-split", ["styleId"]: 20 }, jsx("Box", { ["layout"]: "list-pane", ["styleId"]: 21 }, jsx("Button", { ["action"]: "toggle_stress", ["styleId"]: 22, ["label"]: () => stress() ? "Live tasks" : "100k stress", ["onAction"]: () => setStress(!stress()) }), jsx("VirtualList", { ["id"]: "task_list", ["templateId"]: "task_row", ["rowHeight"]: 44, ["viewportHeight"]: 440, ["styleId"]: 1, ["selectedStyleId"]: 2, ["source"]: stress, ["selected"]: selectedId, ["onAction"]: (action, rowKey) => {
-    if (action !== "select_task")
-      return;
-    const status = readFormStatus(edit);
-    if (status.in_flight || status.has_frozen)
-      return;
-    if (stress() && (status.dirty || status.secret_has_value || status.has_conflict))
-      return;
-    setSelectedId(rowKey);
-  } })), jsx("Box", { ["layout"]: "detail-pane", ["styleId"]: 23 }, jsx("Text", { ["styleId"]: 24, ["text"]: "Select a task" }), jsx("Text", { ["styleId"]: 25, ["text"]: "Title" }), jsx("Field", { ["form"]: edit, ["pointer"]: "/title", ["widget"]: "text" }), jsx("Text", { ["styleId"]: 25, ["text"]: "Status" }), jsx("Field", { ["form"]: edit, ["pointer"]: "/status", ["widget"]: "enum" }), jsx("Text", { ["styleId"]: 25, ["text"]: "Priority" }), jsx("Field", { ["form"]: edit, ["pointer"]: "/priority", ["widget"]: "stepper" }), jsx("Text", { ["styleId"]: 25, ["text"]: "Needs review" }), jsx("Field", { ["form"]: edit, ["pointer"]: "/needs_review", ["widget"]: "checkbox" }), jsx("Text", { ["styleId"]: 25, ["text"]: "Audit note" }), jsx("SecretField", { ["form"]: edit, ["pointer"]: "/audit_note" }), jsx("Button", { ["action"]: "submit_edit", ["styleId"]: 22, ["label"]: "Save Task" }), jsx("Show", { ["when"]: "has_conflict", ["form"]: edit }, jsx("Text", { ["styleId"]: 26, ["text"]: "The task changed on the server." }), jsx("Button", { ["action"]: "conflict_reload", ["styleId"]: 22, ["label"]: "Reload Server" }), jsx("Button", { ["action"]: "conflict_keep", ["styleId"]: 22, ["label"]: "Rebase & Keep Mine" })), jsx("Show", { ["when"]: "has_frozen", ["form"]: edit }, jsx("Text", { ["styleId"]: 26, ["text"]: "The last save has an unknown outcome." }), jsx("Button", { ["action"]: "replay_frozen", ["styleId"]: 22, ["label"]: "Replay Same Key" }), jsx("Button", { ["action"]: "reconcile_frozen", ["styleId"]: 22, ["label"]: "Reconcile Read" }), jsx("Button", { ["action"]: "mark_reconciled", ["styleId"]: 22, ["label"]: "Mark Reconciled", ["onAction"]: () => resolveFrozen(readFormStatus(edit).frozen_intent_h, "mark_reconciled") }), jsx("Button", { ["action"]: "abandon_frozen", ["styleId"]: 22, ["label"]: "Abandon", ["onAction"]: () => resolveFrozen(readFormStatus(edit).frozen_intent_h, "abandon") }))));
+  const palette = openForm("command_palette", "", {});
+  const commands = ["Save Task", "Focus task list", "Focus task details"];
+  const focusList = () => setListFocus(listFocus() + 1);
+  const focusDetail = () => setDetailFocus(detailFocus() + 1);
+  const save = () => submitForm(edit);
+  return [
+    jsx("Keymap", { __nbKeymap: "km_188db2d9" }),
+    jsx("Box", { ["layout"]: "row-split", ["styleId"]: 20 }, jsx("FocusScope", { ["layout"]: "list-pane", ["styleId"]: 21, ["autoFocus"]: () => listFocus() % 2 === 1 }, jsx("Keymap", { ["onAction"]: focusDetail, __nbKeymap: "km_cfc8a4a8" }), jsx("FocusScope", { ["autoFocus"]: () => listFocus() > 0 && listFocus() % 2 === 0 }, jsx("Button", { ["action"]: "toggle_stress", ["styleId"]: 22, ["label"]: () => stress() ? "Live tasks" : "100k stress", ["onAction"]: () => setStress(!stress()) })), jsx("VirtualList", { ["id"]: "task_list", ["templateId"]: "task_row", ["rowHeight"]: 44, ["viewportHeight"]: 440, ["styleId"]: 1, ["selectedStyleId"]: 2, ["source"]: stress, ["selected"]: selectedId, ["onAction"]: (action, rowKey) => {
+      if (action !== "select_task")
+        return;
+      const status = readFormStatus(edit);
+      if (status.in_flight || status.has_frozen)
+        return;
+      if (stress() && (status.dirty || status.secret_has_value || status.has_conflict))
+        return;
+      setSelectedId(rowKey);
+    } }), jsx("Button", { ["action"]: "open_palette", ["styleId"]: 22, ["label"]: "Commands", ["onAction"]: () => {
+      setCommand(0);
+      setPaletteOpen(true);
+    } })), jsx("FocusScope", { ["layout"]: "detail-pane", ["styleId"]: 23, ["autoFocus"]: () => detailFocus() % 2 === 1 }, jsx("Keymap", { ["onAction"]: focusList, __nbKeymap: "km_8eb4f9bb" }), jsx("Text", { ["styleId"]: 24, ["text"]: "Select a task" }), jsx("Text", { ["styleId"]: 25, ["text"]: "Title" }), jsx("FocusScope", { ["autoFocus"]: () => detailFocus() > 0 && detailFocus() % 2 === 0 }, jsx("Field", { ["form"]: edit, ["pointer"]: "/title", ["widget"]: "text" })), jsx("Text", { ["styleId"]: 25, ["text"]: "Status" }), jsx("Field", { ["form"]: edit, ["pointer"]: "/status", ["widget"]: "enum" }), jsx("Text", { ["styleId"]: 25, ["text"]: "Priority" }), jsx("Field", { ["form"]: edit, ["pointer"]: "/priority", ["widget"]: "stepper" }), jsx("Text", { ["styleId"]: 25, ["text"]: "Needs review" }), jsx("Field", { ["form"]: edit, ["pointer"]: "/needs_review", ["widget"]: "checkbox" }), jsx("Text", { ["styleId"]: 25, ["text"]: "Audit note" }), jsx("SecretField", { ["form"]: edit, ["pointer"]: "/audit_note" }), jsx("Button", { ["action"]: "submit_edit", ["styleId"]: 22, ["label"]: "Save Task", ["onAction"]: save }), jsx("Show", { ["when"]: "has_conflict", ["form"]: edit }, jsx("Text", { ["styleId"]: 26, ["text"]: "The task changed on the server." }), jsx("Button", { ["action"]: "conflict_reload", ["styleId"]: 22, ["label"]: "Reload Server", ["onAction"]: () => resolveConflict(edit, "reload") }), jsx("Button", { ["action"]: "conflict_keep", ["styleId"]: 22, ["label"]: "Rebase & Keep Mine", ["onAction"]: () => resolveConflict(edit, "rebase_keep") })), jsx("Show", { ["when"]: "has_frozen", ["form"]: edit }, jsx("Text", { ["styleId"]: 26, ["text"]: "The last save has an unknown outcome." }), jsx("Button", { ["action"]: "replay_frozen", ["styleId"]: 22, ["label"]: "Replay Same Key", ["onAction"]: () => resolveFrozen(readFormStatus(edit).frozen_intent_h, "replay_same_key") }), jsx("Button", { ["action"]: "reconcile_frozen", ["styleId"]: 22, ["label"]: "Reconcile Read", ["onAction"]: () => resolveFrozen(readFormStatus(edit).frozen_intent_h, "reconcile_read") }), jsx("Button", { ["action"]: "mark_reconciled", ["styleId"]: 22, ["label"]: "Mark Reconciled", ["onAction"]: () => resolveFrozen(readFormStatus(edit).frozen_intent_h, "mark_reconciled") }), jsx("Button", { ["action"]: "abandon_frozen", ["styleId"]: 22, ["label"]: "Abandon", ["onAction"]: () => resolveFrozen(readFormStatus(edit).frozen_intent_h, "abandon") }))), jsx("Show", { ["when"]: paletteOpen }, jsx("FocusScope", { ["layout"]: "command-palette", ["styleId"]: 28, ["trap"]: true, ["autoFocus"]: true, ["restoreFocus"]: true }, jsx("Keymap", { ["onAction"]: (action) => {
+      if (action === "previous_command" || action === "next_command") {
+        const step = action === "next_command" ? 1 : commands.length - 1;
+        setCommand((command() + step) % commands.length);
+        return;
+      }
+      setPaletteOpen(false);
+      if (action === "run_palette") {
+        if (command() === 0)
+          save();
+        else if (command() === 1)
+          focusList();
+        else
+          focusDetail();
+      }
+    }, __nbKeymap: "km_3abc416e" }), jsx("Text", { ["text"]: "Command palette" }), jsx("Text", { ["styleId"]: 25, ["text"]: "Command input" }), jsx("Field", { ["form"]: palette, ["pointer"]: "/query" }), jsx("Text", { ["styleId"]: 25, ["text"]: "Tab to commands, then ↑ or ↓ to select" }), jsx("Button", { ["action"]: "run_palette", ["styleId"]: 22, ["label"]: () => "Run " + commands[command()] }), jsx("Button", { ["action"]: "close_palette", ["styleId"]: 22, ["label"]: "Close" }))))
+  ];
 }
 
 // nbtsx:nbtsx:entry
-var lifecycle = createApp(TaskDeskSlice, globalThis.__nbRowTemplatesJson, "dbfe827d95518acc90a76fe2ad09885841c53b94a42f747f2b321e5e9057b752");
+var lifecycle = createApp(TaskDeskSlice, globalThis.__nbRowTemplatesJson, "936ca2974a77eeb7aac404ff6f914528f7fa5cf24fb54f3264cc4a902945f060");
 if (typeof TaskDeskSlice !== "function")
   throw new TypeError("nb-tsx entry must export a component function");
 globalThis.__nbApp = lifecycle;

@@ -13,7 +13,7 @@ import {
 // Values
 pub const CONTRACT_REV : String = "taskdesk-tsx-1"
 
-pub const CONTRACT_SHA256 : String = "dbfe827d95518acc90a76fe2ad09885841c53b94a42f747f2b321e5e9057b752"
+pub const CONTRACT_SHA256 : String = "936ca2974a77eeb7aac404ff6f914528f7fa5cf24fb54f3264cc4a902945f060"
 
 pub const CONTRACT_VERSION : String = "TaskDesk@0.1.0"
 

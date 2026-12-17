@@ -41,5 +41,63 @@
         }
       ]
     }
+  ],
+  "keymaps": [
+    {
+      "id": "km_188db2d9",
+      "bindings": [
+        {
+          "key": "Mod+S",
+          "action": "submit_edit"
+        },
+        {
+          "key": "Mod+K",
+          "action": "open_palette"
+        },
+        {
+          "key": "F6",
+          "action": "focus_detail"
+        }
+      ]
+    },
+    {
+      "id": "km_3abc416e",
+      "bindings": [
+        {
+          "key": "Escape",
+          "action": "close_palette"
+        },
+        {
+          "key": "Enter",
+          "action": "run_palette"
+        },
+        {
+          "key": "Up",
+          "action": "previous_command"
+        },
+        {
+          "key": "Down",
+          "action": "next_command"
+        }
+      ]
+    },
+    {
+      "id": "km_8eb4f9bb",
+      "bindings": [
+        {
+          "key": "F6",
+          "action": "focus_list"
+        }
+      ]
+    },
+    {
+      "id": "km_cfc8a4a8",
+      "bindings": [
+        {
+          "key": "F6",
+          "action": "focus_detail"
+        }
+      ]
+    }
   ]
 }

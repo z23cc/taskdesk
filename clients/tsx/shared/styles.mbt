@@ -131,6 +131,14 @@ pub fn register_styles(host : @runtime_abi.RuntimeHost) -> Unit {
         text: text_style(12.0, @nb.Color::rgb(4, 120, 87)),
       },
     ),
+    (
+      28,
+      {
+        layout: pad(column, 12.0),
+        paint: panel(@nb.Color::rgb(239, 244, 255)),
+        text: text_style(14.0, ink),
+      },
+    ),
   ]
   for entry in entries {
     host.register_style(entry.0, entry.1) |> ignore

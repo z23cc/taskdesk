@@ -402,6 +402,22 @@ pub fn nb_tsx_font_ready() -> Unit {
 // -- the frozen ABI v1 surface for app.bundle.js ------------------------------
 
 ///|
+#export_name("nb_rt_bind_focus_scope")
+pub fn nb_rt_bind_focus_scope(
+  scope : Int32,
+  node : Int32,
+  flags : Int32,
+) -> Int32 {
+  driver.nb_rt_bind_focus_scope(scope, node, flags)
+}
+
+///|
+#export_name("nb_rt_bind_keymap")
+pub fn nb_rt_bind_keymap(scope : Int32, node : Int32, table : Int32) -> Int32 {
+  driver.nb_rt_bind_keymap(scope, node, table)
+}
+
+///|
 #export_name("nb_rt_bind_field")
 pub fn nb_rt_bind_field(
   scope : Int32,

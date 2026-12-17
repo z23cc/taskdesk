@@ -19,6 +19,7 @@ pub struct TaskForms {
   priv bridge : @runtime_bridge.RuntimeBridge
   priv contracts : Map[String, @headless.OpContract]
   priv slots : Map[Int32, Slot]
+  priv palette_queries : Map[Int32, String]
   priv mut next_id : Int32
   priv clock : () -> UInt64
 }
@@ -41,9 +42,23 @@ pub fn TaskForms::new(
       ),
     },
     slots: Map([]),
+    palette_queries: Map([]),
     next_id: 1,
     clock,
   }
+}
+
+///|
+const PALETTE_OP = "command_palette"
+
+///|
+const PALETTE_QUERY = "/query"
+
+///|
+fn TaskForms::next_form_id(self : TaskForms) -> Int32 {
+  let id = self.next_id
+  self.next_id = id + 1
+  id
 }
 
 ///|
@@ -243,6 +258,9 @@ pub impl @runtime_abi.FormPort for TaskForms with fn pointer_kind(
   op_name,
   pointer,
 ) {
+  if op_name == PALETTE_OP {
+    return if pointer == PALETTE_QUERY { Readable } else { Unknown }
+  }
   match self.bridge.op_pointer_kind(op_name, pointer) {
     1 => Readable
     2 => WriteOnly
@@ -257,18 +275,26 @@ pub impl @runtime_abi.FormPort for TaskForms with fn open_form(
   base_revision,
   seed,
 ) {
+  if op_name == PALETTE_OP {
+    let id = self.next_form_id()
+    self.palette_queries[id] = ""
+    return id
+  }
   let h = self.bridge.open_form(op_name, base_revision, seed.stringify())
   if h <= 0 {
     return if h == 0 { @runtime_abi.ERR_INVALID_ARG } else { h }
   }
-  let id = self.next_id
-  self.next_id = id + 1
+  let id = self.next_form_id()
   self.slots[id] = { op_name, bridge_h: h, task_id: "", }
   id
 }
 
 ///|
 pub impl @runtime_abi.FormPort for TaskForms with fn close_form(self, form) {
+  if self.palette_queries.contains(form) {
+    self.palette_queries.remove(form)
+    return @runtime_abi.OK
+  }
   guard self.slots.get(form) is Some(slot) else {
     return @runtime_abi.ERR_STALE_HANDLE
   }
@@ -282,6 +308,9 @@ pub impl @runtime_abi.FormPort for TaskForms with fn read_field(
   form,
   pointer,
 ) {
+  if self.palette_queries.get(form) is Some(query) {
+    return if pointer == PALETTE_QUERY { query } else { "" }
+  }
   self.bridge.read_field(self.bridge_h(form), pointer).unwrap_or("")
 }
 
@@ -292,6 +321,12 @@ pub impl @runtime_abi.FormPort for TaskForms with fn write_field(
   pointer,
   value,
 ) {
+  if self.palette_queries.contains(form) {
+    if pointer == PALETTE_QUERY {
+      self.palette_queries[form] = value
+    }
+    return
+  }
   // A slot on no task takes no edits: its draft stays clean, and the next
   // form sync puts the widget back.
   guard self.slots.get(form) is Some(slot) && slot.task_id != "" else { return }
@@ -320,6 +355,9 @@ pub impl @runtime_abi.FormPort for TaskForms with fn write_secret(
 
 ///|
 pub impl @runtime_abi.FormPort for TaskForms with fn submit_form(self, form) {
+  if self.palette_queries.contains(form) {
+    return @runtime_abi.ERR_INVALID_ARG
+  }
   guard self.slots.get(form) is Some(slot) else {
     return @runtime_abi.ERR_STALE_HANDLE
   }

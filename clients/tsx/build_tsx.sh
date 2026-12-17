@@ -4,7 +4,7 @@
 #   bash clients/tsx/build_tsx.sh           # regenerate dist/ and the host digest
 #   bash clients/tsx/build_tsx.sh --check   # fail if any generated file drifted
 #
-# Pipeline: the live Contract IR (`spec/cmd/contract_ir`) -> its SHA-256 ->
+# Pipeline: live Contract IR plus the TSX-only form -> its SHA-256 ->
 # Stage 1 `bun check --no-script -p` on the unchanged project -> Stage 2
 # `nativebit/tools/nb-tsx` -> `dist/app.bundle.js` + `dist/row_templates.ir.json`
 # and `shared/contract_meta.mbt`, which hands both hosts the same contract
@@ -37,7 +37,16 @@ fi
 work="$(mktemp -d -t taskdesk-tsx.XXXXXX)"
 trap 'rm -rf "${work}"' EXIT
 
-(cd "${TASKDESK_ROOT}" && moon run --target native spec/cmd/contract_ir) > "${work}/contract.ir.json"
+(cd "${TASKDESK_ROOT}" && moon run --target native spec/cmd/contract_ir) > "${work}/service.ir.json"
+bun -e '
+  const ir = await Bun.file(process.argv[1]).json();
+  if (ir.operations.some(op => op.name === "command_palette")) throw new Error("command_palette must be local");
+  ir.operations.push({
+    name: "command_palette",
+    input_schema: { type: "object", properties: { query: { type: "string" } } },
+  });
+  process.stdout.write(JSON.stringify(ir));
+' "${work}/service.ir.json" > "${work}/contract.ir.json"
 sha="$(shasum -a 256 "${work}/contract.ir.json" | cut -d' ' -f1)"
 
 echo "stage 1: bun check --no-script -p src/tsconfig.json"
