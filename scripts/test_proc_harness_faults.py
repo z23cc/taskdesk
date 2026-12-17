@@ -106,6 +106,7 @@ class FaultInjectionTests(unittest.TestCase):
 
 sys.path.insert(0, str(ROOT / "scripts"))
 import verify_desktop_e2e as desktop_e2e  # noqa: E402
+import verify_e2e as server_e2e  # noqa: E402
 from proc_harness import ProcessHarness  # noqa: E402
 
 
@@ -157,6 +158,15 @@ class LineProtocolTests(unittest.TestCase):
                     desktop_e2e.Proxy(harness, 1, Path(directory) / "proxy.log")
             finally:
                 desktop_e2e.PROXY = original
+
+    def test_server_mcp_reply_is_read_through_the_harness(self):
+        # The harness drains stdout on its own thread, so a reader of the raw pipe never sees
+        # the reply.
+        with ProcessHarness("server-mcp") as harness:
+            managed = harness.spawn(
+                "writer", [sys.executable, "-c", "import os; os.write(1, b'{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}\\n')"]
+            )
+            self.assertEqual(server_e2e.McpStdio(managed).result(2), {})
 
 
 class ConsistencyTests(unittest.TestCase):

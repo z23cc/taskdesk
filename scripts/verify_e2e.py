@@ -5,7 +5,6 @@ import http.client
 import json
 import os
 import re
-import select
 import shutil
 import signal
 import socket
@@ -44,7 +43,7 @@ def launch(db, mode, env, *args):
         )
         process = managed.process
         try:
-            yield process, log_path
+            yield managed, log_path
             if stdio:
                 process.stdin.close()
                 assert managed.wait_for_exit("server --stdio exit", TIMEOUT) == 0, process.returncode
@@ -211,9 +210,9 @@ def changed(stream, deadline, *, seq, task_id, revision, actor, kind):
 
 
 class McpStdio:
-    def __init__(self, process):
-        self.process = process
-        self.buffer = bytearray()
+    def __init__(self, managed):
+        self.managed = managed
+        self.process = managed.process
 
     def send(self, method, params=None, request_id=None):
         frame = {"jsonrpc": "2.0", "method": method}
@@ -225,17 +224,10 @@ class McpStdio:
         self.process.stdin.flush()
 
     def result(self, request_id):
-        deadline = time.monotonic() + TIMEOUT
-        fd = self.process.stdout.fileno()
-        while b"\n" not in self.buffer:
-            remaining = deadline - time.monotonic()
-            assert remaining > 0 and select.select([fd], [], [], remaining)[0], (
-                f"MCP STDIO response {request_id} timed out"
-            )
-            chunk = os.read(fd, 4096)
-            assert chunk, f"MCP STDIO closed before response {request_id}"
-            self.buffer.extend(chunk)
-        line, _, self.buffer = self.buffer.partition(b"\n")
+        # The harness drains stdout itself; read whole lines from it, never from the pipe.
+        line = self.managed.read_line_bytes(f"MCP STDIO response {request_id}", TIMEOUT)
+        assert line is not None, f"MCP STDIO closed before response {request_id}"
+        # json.loads decodes the bytes as strict UTF-8.
         response = json.loads(line)
         assert response.get("jsonrpc") == "2.0" and response.get("id") == request_id, (
             response
@@ -322,7 +314,7 @@ def run_suite(db, env):
     }
 
     with launch(db, "--http", env, "--addr", "127.0.0.1:0") as (http, log):
-        port = bound_port(http, log)
+        port = bound_port(http.process, log)
         listed, _ = request(port, "GET", "/tasks", 200)
         assert (
             len(listed["items"]) == 3
@@ -454,11 +446,10 @@ def run_suite(db, env):
             )
 
         assert_no_plaintext(db, secret.encode())
-        http.kill()
-        assert http.wait(timeout=TIMEOUT) == -signal.SIGKILL
+        assert http.kill() == -signal.SIGKILL
 
     with launch(db, "--http", env, "--addr", "127.0.0.1:0") as (http, log):
-        port = bound_port(http, log)
+        port = bound_port(http.process, log)
         for method, path, key, body, status, expected in [
             ("POST", "/tasks", create_key, create_body, 201, created),
             ("PATCH", task_path, patch_key, patch_body, 200, patched),
