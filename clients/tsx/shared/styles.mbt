@@ -355,5 +355,8 @@ pub fn register_styles(
     }
     entries.push((45 + index, style))
   }
+  for id = 70; id < 80; id = id + 1 {
+    entries.push((id, hint))
+  }
   host.register_styles(entries) |> ignore
 }

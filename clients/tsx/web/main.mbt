@@ -265,6 +265,7 @@ pub fn nb_tsx_step(w : Float, h : Float, dpr : Float) -> Int32 {
   if !mounted.val && host.state() is Mounted {
     mounted.val = true
     ctl.on_mounted()
+    ctl.bind_validation_messages()
   }
   let mut applied = false
   if pending_stress.val is Some(on) {

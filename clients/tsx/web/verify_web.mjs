@@ -603,6 +603,30 @@ async function scenarios(page, url, env, tmp, h, browser) {
   seen.B3_S6 = await verifyFocusKeymap(page, { wait, click, select, axSet, frames, status, nonce });
   console.log(`[${browser}] B3_S6 ${JSON.stringify(seen.B3_S6)}`);
 
+  async function assertInlineError(message, fieldLabel) {
+    const layout = await wait("visible inline error and its ARIA relation", `(() => {
+      const owner = __b3.fieldAfter(${JSON.stringify(fieldLabel)});
+      if (owner?.getAttribute("aria-invalid") !== "true") return null;
+      const error = (owner.getAttribute("aria-errormessage") ?? "").split(/\\s+/)
+        .map(id => document.getElementById(id))
+        .find(node => node?.textContent === ${JSON.stringify(message)});
+      if (!error) return null;
+      const { status_line, banner } = __taskdesk.state();
+      const footer = __b3.byLabel(status_line), feed = __b3.byLabel(banner);
+      if (!footer || !feed) return null;
+      const { width, height } = document.querySelector("#surface").getBoundingClientRect();
+      return { error: __b3.rect(error), owner: __b3.rect(owner),
+        bars: [__b3.rect(footer), __b3.rect(feed)], width, height };
+    })()`, 5_000);
+    const { error, owner, bars, width, height } = layout;
+    if (!(error.w > 0 && error.h > 0 && error.x >= 0 && error.y >= 0 &&
+        error.x + error.w <= width && error.y + error.h <= height &&
+        owner.y + owner.h <= error.y &&
+        bars.every(bar => error.y + error.h <= bar.y))) {
+      throw new Error(`Inline error outside its field or overlapping the status bars: ${JSON.stringify(layout)}`);
+    }
+  }
+
   // (3) Cross-field 422: the check box, and only it, is aria-invalid.
   const reviewTask = await select("B3 Review target");
   await wait("the review target's needs_review=true", `__taskdesk.wasm.td_field("/needs_review") === "true"`, 5_000);
@@ -622,6 +646,13 @@ async function scenarios(page, url, env, tmp, h, browser) {
     aria_invalid: `${invalid.length} node (role=${invalid[0].role})`,
   };
   console.log(`[${browser}] B3_S3 ${JSON.stringify(seen.B3_S3)}`);
+  await assertInlineError("Clear Needs review before marking this task Done.", "Needs review");
+  await press("+ New Task");
+  await axSet(`__b3.fieldAfter("Title (3–120 characters)")`, "ab");
+  await press("Create Task (POST)");
+  await assertInlineError("Use 3 to 120 characters.", "Title (3–120 characters)");
+  await press("Back to Edit");
+  console.log(`[${browser}] B3_INLINE_VALIDATION {"review_and_title_fit":true}`);
 
   // (4b) A committed write whose reply is lost, SIGKILL, restart, replay.
   const dropTask = await select("B3 Drop target");

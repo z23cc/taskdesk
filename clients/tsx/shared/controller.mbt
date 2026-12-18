@@ -438,6 +438,7 @@ pub fn SliceController::tick(
   }
   // Bridge completions settle drafts and statuses outside any dispatch.
   self.host.sync_forms()
+  self.sync_validation()
   changed
 }
 

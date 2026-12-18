@@ -61,6 +61,7 @@ pub struct SliceController {
 }
 pub fn SliceController::active(Self) -> Bool
 pub fn SliceController::banner(Self) -> String
+pub fn SliceController::bind_validation_messages(Self) -> Unit
 pub fn SliceController::change_events(Self) -> Int32
 pub fn SliceController::configure_mcp(Self, String, String, (String, (Bool) -> Unit) -> Unit) -> Unit
 pub fn SliceController::edit_form(Self) -> Int32

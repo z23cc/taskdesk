@@ -1076,6 +1076,59 @@ fn Rig::scenario_conflict(self : Rig, id : String) -> Unit raise {
 }
 
 ///|
+fn Rig::assert_inline_error(
+  self : Rig,
+  message : String,
+  field : String,
+) -> Unit raise {
+  let owner = self.field_after(field)
+  let mut presented = None
+  self.wait("the visible error and its NBAX owner: " + message, 5_000UL, () => {
+    guard self.win.ax_bytes is Some(bytes) &&
+      @host.decode_nbax_v5(bytes) is Ok(packet) else {
+      return false
+    }
+    presented = packet.nodes
+      .iter()
+      .find_first(error => {
+        error.role is ErrorMessage &&
+        error.label == message &&
+        error.rect.h > 0.0 &&
+        error.row_index >= 0 &&
+        packet.nodes[error.row_index].packed_id == packed(owner) &&
+        (packet.nodes[error.row_index].flags & FLAG_INVALID) != 0U
+      })
+    presented is Some(_)
+  })
+  let rect = presented.unwrap().rect
+  let (width, height) = self.app.host.driver().viewport()
+  assert_true(
+    rect.w > 0.0 &&
+    rect.h > 0.0 &&
+    rect.x >= 0.0 &&
+    rect.y >= 0.0 &&
+    rect.x + rect.w <= width &&
+    rect.y + rect.h <= height,
+    msg="Field error extends beyond the viewport",
+  )
+  assert_true(owner.presented_rect.y + owner.presented_rect.h <= rect.y)
+  guard @transport.parse_body(self.app.ctl.state_json())
+    is Parsed(Object(state)) else {
+    fail("missing TaskDesk state")
+  }
+  for key in ["status_line", "banner"] {
+    guard state.get(key) is Some(String(text)) &&
+      self.find_text(text) is Some(bar) else {
+      fail("missing status bar: \{key}")
+    }
+    assert_true(
+      rect.y + rect.h <= bar.presented_rect.y,
+      msg="Field error overlaps " + key,
+    )
+  }
+}
+
+///|
 fn Rig::scenario_review(self : Rig) -> Unit raise {
   let target = self.row("B3 Review target")
   if !target.needs_review {
@@ -1116,6 +1169,9 @@ fn Rig::scenario_review(self : Rig) -> Unit raise {
       "NBAX v5: \{invalid.length()} invalid nodes, check box only: \{checkbox}",
     )
   }
+  self.assert_inline_error(
+    "Clear Needs review before marking this task Done.", "Needs review",
+  )
   say("B3_S3", {
     "task": Json::string(target.id),
     "field_errors": Json::array(
@@ -1128,6 +1184,14 @@ fn Rig::scenario_review(self : Rig) -> Unit raise {
     ),
     "nbax_frame": Json::number(d.frame_id.reinterpret_as_int().to_double()),
   })
+  self.press("+ New Task")
+  self.set_value(self.field_after("Title (3–120 characters)"), "ab")
+  self.press("Create Task (POST)")
+  self.assert_inline_error(
+    "Use 3 to 120 characters.", "Title (3–120 characters)",
+  )
+  self.press("Back to Edit")
+  say("B3_INLINE_VALIDATION", { "review_and_title_fit": Json::boolean(true) })
 }
 
 ///|

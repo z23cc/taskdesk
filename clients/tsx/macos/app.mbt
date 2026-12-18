@@ -112,7 +112,6 @@ struct App {
   list_pool : @ob_macos.ClientPool
   sse : SseLink
   trace_changes : Bool
-  mut validation : ValidationMessages?
   mut attached : Bool
 }
 
@@ -193,7 +192,6 @@ fn App::new(
     list_pool: @ob_macos.ClientPool::new(base_url=args.url),
     sse: SseLink::new(args.url, args.token),
     trace_changes: args.smoke && args.harness,
-    validation: None,
     attached: false,
   }
 }
@@ -205,7 +203,10 @@ fn App::tick(self : App) -> Bool {
   let now = now_ms()
   self.sse.tick(self.ctl, now, trace=self.trace_changes)
   let changed = self.ctl.tick(self.bridge_wire, self.list_pool, now)
-  self.sync_validation_messages() || changed
+  if changed {
+    self.publish_smoke_review_message()
+  }
+  changed
 }
 
 ///|
@@ -215,6 +216,7 @@ fn App::after_step(self : App) -> Unit {
   if !self.attached && self.host.state() is Mounted {
     self.attached = true
     self.ctl.on_mounted()
+    self.ctl.bind_validation_messages()
   }
 }
 
