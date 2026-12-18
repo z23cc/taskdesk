@@ -375,7 +375,7 @@ async function scenarios(page, url, env, tmp, h, browser) {
   async function assertNoVisibleErrors() {
     await wait("the error rows to be hidden", `!__b3.nodes().some(node => {
       const label = node.getAttribute("aria-label") ?? "";
-      return (/still needs review and cannot be marked done\\.|^Use 3 to 120 characters\\.$/.test(label)
+      return (/still needs review and cannot be marked done\\.|^Clear Needs review before marking this task Done\\.$|^Use 3 to 120 characters\\.$/.test(label)
         || node.hasAttribute("aria-errormessage")) && __b3.rect(node).h > 0;
     })`, 5_000);
   }
@@ -654,7 +654,7 @@ async function scenarios(page, url, env, tmp, h, browser) {
     aria_invalid: `${invalid.length} node (role=${invalid[0].role})`,
   };
   console.log(`[${browser}] B3_S3 ${JSON.stringify(seen.B3_S3)}`);
-  await assertInlineError(`Task '${reviewTask}' still needs review and cannot be marked done.`, "Needs review");
+  await assertInlineError("Clear Needs review before marking this task Done.", "Needs review");
   await click(`__b3.fieldAfter("Needs review")`);
   await assertNoVisibleErrors();
   await press("+ New Task");

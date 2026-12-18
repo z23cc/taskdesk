@@ -13,8 +13,6 @@ priv struct Slot {
   mut bridge_h : Int32
   mut task_id : String
   mut orphaned : Bool
-  validation_messages : Map[String, String]
-  mut server_validation : Bool
 }
 
 ///|
@@ -151,8 +149,6 @@ pub fn TaskForms::retarget(
   guard next > 0 else { return false }
   self.bridge.close_form(slot.bridge_h) |> ignore
   slot.bridge_h = next
-  slot.validation_messages.clear()
-  slot.server_validation = false
   slot.task_id = row.id
   slot.orphaned = false
   true
@@ -173,8 +169,6 @@ fn TaskForms::reset_committed_create(
   guard next > 0 else { return false }
   self.bridge.close_form(slot.bridge_h) |> ignore
   slot.bridge_h = next
-  slot.validation_messages.clear()
-  slot.server_validation = false
   true
 }
 
@@ -234,8 +228,6 @@ pub fn TaskForms::clear(
   guard next > 0 else { return false }
   self.bridge.close_form(slot.bridge_h) |> ignore
   slot.bridge_h = next
-  slot.validation_messages.clear()
-  slot.server_validation = false
   slot.task_id = ""
   slot.orphaned = false
   true
@@ -312,12 +304,8 @@ pub fn TaskForms::pump(
   transport : &@transport.HttpTransport,
   budget~ : Int32 = 8,
 ) -> Unit {
-  let observed : &@transport.HttpTransport = ValidationTransport::{
-    forms: self,
-    transport,
-  }
   for _ in 0..<budget {
-    self.bridge.pump(observed, (self.clock)())
+    self.bridge.pump(transport, (self.clock)())
   }
 }
 
@@ -364,14 +352,7 @@ pub impl @runtime_abi.FormPort for TaskForms with fn open_form(
     return if h == 0 { @runtime_abi.ERR_INVALID_ARG } else { h }
   }
   let id = self.next_form_id()
-  self.slots[id] = {
-    op_name,
-    bridge_h: h,
-    task_id: "",
-    orphaned: false,
-    validation_messages: Map([]),
-    server_validation: false,
-  }
+  self.slots[id] = { op_name, bridge_h: h, task_id: "", orphaned: false, }
   id
 }
 
@@ -465,8 +446,6 @@ pub impl @runtime_abi.FormPort for TaskForms with fn submit_form(self, form) {
   guard !slot.orphaned && self.write_block() is None else {
     return @runtime_abi.OK
   }
-  slot.validation_messages.clear()
-  slot.server_validation = false
   self.bridge.submit_form(slot.bridge_h, (self.clock)())
 }
 

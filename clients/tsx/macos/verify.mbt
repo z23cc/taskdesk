@@ -1180,8 +1180,7 @@ fn Rig::scenario_review(self : Rig) -> Unit raise {
     )
   }
   self.assert_inline_error(
-    "Task '\{target.id}' still needs review and cannot be marked done.",
-    "Needs review",
+    "Clear Needs review before marking this task Done.", "Needs review",
   )
   say("B3_S3", {
     "task": Json::string(target.id),

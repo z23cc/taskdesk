@@ -103,7 +103,7 @@ fn Rig::smoke_validation(self : Rig) -> Unit raise {
     p == pointer
   })
   smoke_marker("VALIDATION_422 pointers=\{pointer}")
-  guard self.app.bridge_wire.review_messages.get(Post) is Some(message) else {
+  guard self.app.bridge_wire.review_messages.get(Post) is Some(_) else {
     fail("the server did not return the recognized review error")
   }
   self.wait("NBAX v5 published the linked review error", 5_000UL, () => {
@@ -115,7 +115,7 @@ fn Rig::smoke_validation(self : Rig) -> Unit raise {
     .iter()
     .any(node => {
       node.role is ErrorMessage &&
-      node.label.contains(message) &&
+      node.label == "Clear Needs review before marking this task Done." &&
       node.row_index >= 0 &&
       (packet.nodes[node.row_index].flags & FLAG_INVALID) != 0U &&
       packet.nodes[node.row_index].role is CheckBox(_)
