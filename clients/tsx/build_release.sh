@@ -3,9 +3,13 @@
 # size budgets:
 #
 #   _build/release/taskdesk_tsx.exe   stripped macOS host      <= 4,200,000 B
-#   _build/release/taskdesk_tsx.wasm  Web host (Wasm-GC)        <=   650,000 B raw
-#                                                               <=   240,000 B gzip -9
+#   _build/release/taskdesk_tsx.wasm  Web host (Wasm-GC)        <=   693,000 B raw
+#                                                               <=   256,000 B gzip -9
 #   dist/app.bundle.js                the one portable bundle   <=    32,768 B
+#
+# The Wasm budgets were raised from 650,000 / 240,000 B on 2026-12-17, by the
+# owner's decision, once the Elm desktop retired and the TSX client took on
+# its draft recovery, field error and IME range work.
 #
 #   bash clients/tsx/build_release.sh
 set -euo pipefail
@@ -14,8 +18,8 @@ TSX="$(cd "$(dirname "$0")" && pwd)"
 OUT="${TSX}/_build/release"
 
 EXE_BUDGET=4200000
-WASM_BUDGET=650000
-WASM_GZIP_BUDGET=240000
+WASM_BUDGET=693000
+WASM_GZIP_BUDGET=256000
 BUNDLE_BUDGET=32768
 
 # The bundle and its contract digest are committed; fail on drift rather than
