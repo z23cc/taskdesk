@@ -39,6 +39,7 @@ priv struct ShellState {
   recovery : RecoveryPanel
   pending : Set[Int32]
   validation : FixedArray[Int32]
+  validation_text : FixedArray[Int32]
 }
 
 ///|
@@ -71,6 +72,7 @@ fn ShellState::new() -> ShellState {
     recovery: RecoveryPanel::new(),
     pending: Set([]),
     validation: FixedArray::make(10, 0),
+    validation_text: FixedArray::make(10, 0),
   }
 }
 
@@ -93,6 +95,9 @@ fn SliceController::mount_shell(self : SliceController) -> Unit {
   self.mount_recovery()
   for style = 70; style < 80; style = style + 1 {
     shell.validation[style - 70] = host.box_handle_by_style(style).unwrap_or(0)
+    shell.validation_text[style - 70] = host
+      .text_handle_by_style(style)
+      .unwrap_or(0)
   }
 }
 

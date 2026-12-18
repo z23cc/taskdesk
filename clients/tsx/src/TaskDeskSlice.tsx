@@ -77,27 +77,27 @@ export function TaskDeskSlice() {
               <Field form={edit} styleId={40} pointer="/title" widget="text" />
             </FocusScope>
             <Show styleId={70} when={false}>
-              <Text styleId={70} text="Use 3 to 120 characters." />
+              <Text styleId={70} text="" />
             </Show>
             <Text styleId={25} text="Status" />
             <Field form={edit} styleId={40} pointer="/status" widget="enum" />
             <Show styleId={71} when={false}>
-              <Text styleId={71} text="Choose a valid status." />
+              <Text styleId={71} text="" />
             </Show>
             <Text styleId={25} text="Priority" />
             <Field form={edit} styleId={40} pointer="/priority" widget="stepper" />
             <Show styleId={72} when={false}>
-              <Text styleId={72} text="Choose a priority from 1 to 5." />
+              <Text styleId={72} text="" />
             </Show>
             <Text styleId={25} text="Needs review" />
             <Field form={edit} styleId={40} pointer="/needs_review" widget="checkbox" />
             <Show styleId={73} when={false}>
-              <Text styleId={73} text="Clear Needs review before marking this task Done." />
+              <Text styleId={73} text="" />
             </Show>
             <Text styleId={25} text="Audit note" />
             <SecretField form={edit} styleId={40} pointer="/audit_note" />
             <Show styleId={74} when={false}>
-              <Text styleId={74} text="Use 1 to 500 characters for the audit note." />
+              <Text styleId={74} text="" />
             </Show>
             <Button action="submit_edit" styleId={43} label="Save Task" onAction={save} />
             <Box styleId={34}>
@@ -124,27 +124,27 @@ export function TaskDeskSlice() {
             <Text styleId={25} text="Title (3–120 characters)" />
             <Field form={create} pointer="/title" widget="text" styleId={40} />
             <Show styleId={75} when={false}>
-              <Text styleId={75} text="Use 3 to 120 characters." />
+              <Text styleId={75} text="" />
             </Show>
             <Text styleId={25} text="Initial status" />
             <Field form={create} pointer="/status" widget="enum" styleId={40} />
             <Show styleId={76} when={false}>
-              <Text styleId={76} text="Choose a valid status." />
+              <Text styleId={76} text="" />
             </Show>
             <Text styleId={25} text="Priority (1 highest, 5 lowest)" />
             <Field form={create} pointer="/priority" widget="stepper" styleId={40} />
             <Show styleId={77} when={false}>
-              <Text styleId={77} text="Choose a priority from 1 to 5." />
+              <Text styleId={77} text="" />
             </Show>
             <Text styleId={25} text="Needs human review" />
             <Field form={create} pointer="/needs_review" widget="checkbox" styleId={40} />
             <Show styleId={78} when={false}>
-              <Text styleId={78} text="Clear Needs review before marking this task Done." />
+              <Text styleId={78} text="" />
             </Show>
             <Text styleId={25} text="Audit note (write-only)" />
             <SecretField form={create} pointer="/audit_note" styleId={40} />
             <Show styleId={79} when={false}>
-              <Text styleId={79} text="Use 1 to 500 characters for the audit note." />
+              <Text styleId={79} text="" />
             </Show>
             <Button action="submit_create" styleId={44} label="Create Task (POST)" onAction={handledByHost} />
             <Button action="back_to_edit" styleId={22} label="Back to Edit" onAction={handledByHost} />

@@ -202,11 +202,7 @@ fn App::new(
 fn App::tick(self : App) -> Bool {
   let now = now_ms()
   self.sse.tick(self.ctl, now, trace=self.trace_changes)
-  let changed = self.ctl.tick(self.bridge_wire, self.list_pool, now)
-  if changed {
-    self.publish_smoke_review_message()
-  }
-  changed
+  self.ctl.tick(self.bridge_wire, self.list_pool, now)
 }
 
 ///|

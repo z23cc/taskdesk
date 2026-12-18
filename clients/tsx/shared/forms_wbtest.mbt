@@ -275,6 +275,10 @@ test "FormPort exposes a 422 on needs_review and preserves the draft" {
     ),
   )
   forms.pump(wire, budget=1)
+  assert_eq(
+    forms.slots[form].validation_messages.get("/needs_review"),
+    Some("Clear needs_review before setting done"),
+  )
   let rejected = port.status(form)
   assert_eq(rejected.field_errors, [("/needs_review", "invalid_field")])
   guard wire.requests[0].1.body is Some(Object(fields)) else {

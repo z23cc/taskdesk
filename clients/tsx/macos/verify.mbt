@@ -1129,6 +1129,16 @@ fn Rig::assert_inline_error(
 }
 
 ///|
+fn Rig::assert_no_visible_errors(self : Rig) -> Unit raise {
+  self.wait("the error rows to be hidden", 5_000UL, () => {
+    let packet = self.focus_packet()
+    !packet.nodes
+    .iter()
+    .any(node => node.role is ErrorMessage && node.rect.h > 0.0)
+  })
+}
+
+///|
 fn Rig::scenario_review(self : Rig) -> Unit raise {
   let target = self.row("B3 Review target")
   if !target.needs_review {
@@ -1170,7 +1180,8 @@ fn Rig::scenario_review(self : Rig) -> Unit raise {
     )
   }
   self.assert_inline_error(
-    "Clear Needs review before marking this task Done.", "Needs review",
+    "Task '\{target.id}' still needs review and cannot be marked done.",
+    "Needs review",
   )
   say("B3_S3", {
     "task": Json::string(target.id),
@@ -1184,12 +1195,16 @@ fn Rig::scenario_review(self : Rig) -> Unit raise {
     ),
     "nbax_frame": Json::number(d.frame_id.reinterpret_as_int().to_double()),
   })
+  self.click(self.field_after("Needs review"))
+  self.assert_no_visible_errors()
   self.press("+ New Task")
   self.set_value(self.field_after("Title (3–120 characters)"), "ab")
   self.press("Create Task (POST)")
   self.assert_inline_error(
     "Use 3 to 120 characters.", "Title (3–120 characters)",
   )
+  self.set_value(self.field_after("Title (3–120 characters)"), "Valid title")
+  self.assert_no_visible_errors()
   self.press("Back to Edit")
   say("B3_INLINE_VALIDATION", { "review_and_title_fit": Json::boolean(true) })
 }
@@ -1606,6 +1621,7 @@ fn run_verify(args : Args) -> Bool raise {
     rig.list_node().vl_total_rows == n &&
     app.sse.is_live()
   })
+  rig.assert_no_visible_errors()
   say("B3_READY", {
     "rows": Json::number(app.ctl.feed().rows().length().to_double()),
     "list_h": Json::number(app.ctl.list_handle().to_double()),

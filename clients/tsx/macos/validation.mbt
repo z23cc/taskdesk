@@ -59,15 +59,3 @@ impl @transport.HttpTransport for MacBridgeTransport with fn poll(self, jobs) {
   }
   completion
 }
-
-///|
-/// The packaged smoke checks that the recognized server message reaches NBAX.
-fn App::publish_smoke_review_message(self : App) -> Unit {
-  guard self.bridge_wire.observe_smoke &&
-    self.ctl.visible_form() != self.ctl.edit_form() &&
-    self.bridge_wire.review_messages.get(Post) is Some(message) &&
-    self.host.text_handle_by_style(78) is Some(node) else {
-    return
-  }
-  self.host.nb_rt_set_text(node, message) |> ignore
-}
